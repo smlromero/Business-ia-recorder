@@ -13,9 +13,15 @@ from zoneinfo import ZoneInfo
 from .config import AnalyzerConfig, load_config
 from .drive_sync import DriveSync, IndexVideoRow
 from .gemini_client import GeminiClientError, analyze_video_clip, validate_api_key
-from .motion_filter import ActiveWindow, AudioReport, cut_clip, detect_active_windows, inspect_audio
+from .motion_filter import (
+    AudioReport,
+    compress_clip_for_api,
+    cut_clip,
+    detect_active_windows,
+    inspect_audio,
+)
 from .prompt_builder import (
-    RESPONSE_SCHEMA,
+    OPENAI_RESPONSE_SCHEMA,
     build_analysis_prompt,
     compute_exact_time,
     deduplicate_overlap_events,
@@ -119,8 +125,16 @@ def _process_single_video(
     raw_events: List[Dict[str, Any]] = []
 
     for idx, win in enumerate(windows, 1):
-        clip_path = video_dir / f"clip_{idx:02d}_{int(win.start_sec)}s_{int(win.end_sec)}s.mp4"
-        cut_clip(video_path, clip_path, win.start_sec, win.end_sec, include_audio=has_real_audio)
+        raw_clip_path = video_dir / f"clip_{idx:02d}_{int(win.start_sec)}s_{int(win.end_sec)}s.mp4"
+        cut_clip(video_path, raw_clip_path, win.start_sec, win.end_sec, include_audio=has_real_audio)
+        compact_path = video_dir / f"clip_{idx:02d}_{int(win.start_sec)}s_{int(win.end_sec)}s_api.mp4"
+        send_clip_path = compress_clip_for_api(
+            raw_clip_path,
+            compact_path,
+            max_size_mb=cfg.max_inline_clip_mb,
+            include_audio=has_real_audio,
+        )
+        send_mb = send_clip_path.stat().st_size / (1024 * 1024)
         clip_dur = max(1.0, win.end_sec - win.start_sec)
         prompt = build_analysis_prompt(
             fecha_video=row.fecha,
@@ -131,14 +145,17 @@ def _process_single_video(
             catalog_items=catalog,
             currency_symbol=cfg.currency_symbol,
         )
-        print(f"  Analizando clip {idx}/{len(windows)} con {cfg.gemini_model}...")
+        print(f"  Analizando clip {idx}/{len(windows)} ({send_mb:.2f} MB) con {cfg.gemini_model}...")
         result = analyze_video_clip(
-            file_path=clip_path,
+            file_path=send_clip_path,
             prompt=prompt,
-            response_schema=RESPONSE_SCHEMA,
+            response_schema=OPENAI_RESPONSE_SCHEMA,
             model=cfg.gemini_model,
+            reasoning_effort=cfg.reasoning_effort,
         )
-        for ev in result.get("eventos", []) or []:
+        clip_events = result.get("eventos", []) or []
+        print(f"    -> {len(clip_events)} evento(s) detectado(s) en clip {idx}.")
+        for ev in clip_events:
             if not isinstance(ev, dict):
                 continue
             seg_ini = float(ev.get("segundo_en_clip", 0) or 0)
@@ -214,10 +231,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", help="Ruta al archivo JSON de configuración (por defecto fase2_config.json).")
     parser.add_argument("--dry-run", action="store_true", help="Inspecciona Drive, Sheets, audio y movimiento sin gastar Gemini API.")
     parser.add_argument("--list-only", action="store_true", help="Solo lista videos pendientes según Drive y Sheets.")
-    parser.add_argument("--file", dest="target_file", help="Nombre exacto del .mp4 a procesar (ej. caja_2026-12-15_05-30-05_a_06-00-01.mp4).")
+    parser.add_argument("--file", dest="target_file", help="Nombre exacto del .mp4 a procesar (ej. caja_2026-12-15_06-30-01_a_07-00-01.mp4).")
     parser.add_argument("--local-video", help="Ruta local ya descargada correspondiente a --file (evita re-descargar).")
     parser.add_argument("--limit", type=int, default=None, help="Número máximo de videos a procesar en esta corrida.")
-    parser.add_argument("--model", dest="gemini_model", help="Modelo Gemini a usar (ej. gemini-2.5-flash).")
+    parser.add_argument("--model", dest="gemini_model", help="Modelo Gemini a usar (ej. gemini-3.6-flash).")
     parser.add_argument("--min-duration-min", type=float, default=None, help="Duración mínima en minutos para incluir videos.")
     parser.add_argument("--force", action="store_true", help="Permite procesar aunque ya aparezca marcado como analizado.")
     return parser

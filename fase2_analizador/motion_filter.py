@@ -1,8 +1,9 @@
-"""Inspección de audio, detección de ventanas con movimiento y recorte sin recodificar."""
+"""Inspección de audio, detección de ventanas con movimiento, recorte sin recodificar y compresión ligera."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 from pathlib import Path
 import struct
@@ -320,5 +321,107 @@ def cut_clip(
                 pkt.pts = new_pts
                 pkt.stream = out_s
                 out.mux(pkt)
+
+    return dst_p
+
+
+def compress_clip_for_api(
+    src_clip_path: str | Path,
+    dst_clip_path: str | Path,
+    max_size_mb: float = 9.5,
+    target_width: int = 1280,
+    target_fps: int = 2,
+    include_audio: bool = True,
+) -> Path:
+    """Compacta clips mayores a `max_size_mb` a 720p @ 2 fps + audio AAC 16 kHz para envío inline."""
+    src_p = Path(src_clip_path)
+    if src_p.stat().st_size <= int(max_size_mb * 1024 * 1024):
+        return src_p
+
+    dst_p = Path(dst_clip_path)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+
+    with av.open(str(src_p)) as inp:
+        in_v = next((s for s in inp.streams if s.type == "video"), None)
+        if in_v is None:
+            raise ValueError(f"El clip {src_p} no contiene pista de video.")
+        in_a = next((s for s in inp.streams if s.type == "audio"), None) if include_audio else None
+
+        src_w = int(in_v.width or target_width)
+        src_h = int(in_v.height or 720)
+        out_w = min(src_w, int(target_width))
+        out_w = max(2, (out_w // 2) * 2)
+        out_h = max(2, (int(round(src_h * out_w / src_w)) // 2) * 2)
+
+        in_v.codec_context.thread_type = "AUTO"
+        demux_streams = [in_v] + ([in_a] if in_a is not None else [])
+
+        with av.open(str(dst_p), mode="w") as out:
+            out_v = out.add_stream("libx264", rate=target_fps)
+            out_v.width = out_w
+            out_v.height = out_h
+            out_v.pix_fmt = "yuv420p"
+            out_v.time_base = Fraction(1, target_fps)
+            out_v.options = {"preset": "veryfast", "crf": "26"}
+
+            out_a = None
+            resampler = None
+            if in_a is not None:
+                out_a = out.add_stream("aac", rate=16000)
+                out_a.layout = "mono"
+                out_a.format = "fltp"
+                out_a.bit_rate = 48000
+                out_a.time_base = Fraction(1, 16000)
+                resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
+
+            sample_interval = 1.0 / float(target_fps)
+            next_sample_t: Optional[float] = None
+            out_v_pts = 0
+            in_v_idx = 0
+            fallback_fps = float(in_v.average_rate or 15)
+            audio_samples_pts = 0
+
+            for pkt in inp.demux(demux_streams):
+                if pkt.dts is None:
+                    continue
+                if pkt.stream.index == in_v.index:
+                    for frame in pkt.decode():
+                        t = (
+                            float(frame.pts * in_v.time_base)
+                            if (frame.pts is not None and in_v.time_base)
+                            else (in_v_idx / fallback_fps)
+                        )
+                        in_v_idx += 1
+                        if next_sample_t is None or t >= (next_sample_t - 1e-4):
+                            rf = frame.reformat(width=out_w, height=out_h, format="yuv420p")
+                            rf.pts = out_v_pts
+                            rf.time_base = out_v.time_base
+                            rf.pict_type = av.video.frame.PictureType.NONE
+                            for out_pkt in out_v.encode(rf):
+                                out.mux(out_pkt)
+                            out_v_pts += 1
+                            next_sample_t = (t if next_sample_t is None else next_sample_t) + sample_interval
+                            if next_sample_t < t:
+                                next_sample_t = t + sample_interval
+                elif out_a is not None and resampler is not None:
+                    for frame in pkt.decode():
+                        for rframe in resampler.resample(frame):
+                            rframe.pts = audio_samples_pts
+                            rframe.time_base = Fraction(1, 16000)
+                            audio_samples_pts += rframe.samples
+                            for out_pkt in out_a.encode(rframe):
+                                out.mux(out_pkt)
+
+            for out_pkt in out_v.encode(None):
+                out.mux(out_pkt)
+            if out_a is not None and resampler is not None:
+                for rframe in resampler.resample(None):
+                    rframe.pts = audio_samples_pts
+                    rframe.time_base = Fraction(1, 16000)
+                    audio_samples_pts += rframe.samples
+                    for out_pkt in out_a.encode(rframe):
+                        out.mux(out_pkt)
+                for out_pkt in out_a.encode(None):
+                    out.mux(out_pkt)
 
     return dst_p

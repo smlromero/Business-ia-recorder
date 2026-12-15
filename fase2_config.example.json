@@ -1,7 +1,9 @@
 {
   "driveFolderId": "REEMPLAZAR_CON_ID_CARPETA_GRABACIONES_NEGOCIO",
   "spreadsheetId": "REEMPLAZAR_CON_ID_CONTROL_NEGOCIO_IA",
-  "geminiModel": "gemini-2.5-flash",
+  "geminiModel": "gemini-3.6-flash",
+  "reasoningEffort": "low",
+  "maxInlineClipMB": 9.5,
   "currencySymbol": "S/",
   "timezone": "America/Lima",
   "minVideoDurationMin": 1.0,
@@ -12,6 +14,6 @@
   "clipPadBeforeSec": 15,
   "clipPadAfterSec": 15,
   "clipMergeGapSec": 35,
-  "clipMaxDurationSec": 360,
-  "clipOverlapSec": 5
+  "clipMaxDurationSec": 150,
+  "clipOverlapSec": 10
 }

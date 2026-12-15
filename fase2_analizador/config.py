@@ -13,7 +13,9 @@ from typing import Any, Dict, Optional
 class AnalyzerConfig:
     drive_folder_id: str = ""
     spreadsheet_id: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.6-flash"
+    reasoning_effort: str = "low"
+    max_inline_clip_mb: float = 9.5
     currency_symbol: str = "S/"
     timezone: str = "America/Lima"
     min_video_duration_min: float = 1.0
@@ -24,8 +26,8 @@ class AnalyzerConfig:
     clip_pad_before_sec: int = 15
     clip_pad_after_sec: int = 15
     clip_merge_gap_sec: int = 35
-    clip_max_duration_sec: int = 360
-    clip_overlap_sec: int = 5
+    clip_max_duration_sec: int = 150
+    clip_overlap_sec: int = 10
     temp_dir: str = ""
 
 
@@ -33,6 +35,8 @@ _KEY_MAP = {
     "driveFolderId": "drive_folder_id",
     "spreadsheetId": "spreadsheet_id",
     "geminiModel": "gemini_model",
+    "reasoningEffort": "reasoning_effort",
+    "maxInlineClipMB": "max_inline_clip_mb",
     "currencySymbol": "currency_symbol",
     "timezone": "timezone",
     "minVideoDurationMin": "min_video_duration_min",
@@ -102,6 +106,8 @@ def load_config(
                 setattr(cfg, attr_name, val)
 
     # Normalizar tipos numéricos básicos
+    cfg.reasoning_effort = str(cfg.reasoning_effort or "").strip()
+    cfg.max_inline_clip_mb = max(1.0, float(cfg.max_inline_clip_mb))
     cfg.min_video_duration_min = float(cfg.min_video_duration_min)
     cfg.motion_sample_step_sec = max(1, int(cfg.motion_sample_step_sec))
     cfg.motion_threshold_rms = float(cfg.motion_threshold_rms)

@@ -8,10 +8,15 @@ import unittest
 
 import av
 
+from unittest.mock import patch
+import os
+
 from fase2_analizador.config import AnalyzerConfig
 from fase2_analizador.drive_sync import EXPECTED_COLUMNS, parse_index_csv, update_csv_analizado_ia
+from fase2_analizador.gemini_client import get_api_key
 from fase2_analizador.motion_filter import (
     ActiveWindow,
+    compress_clip_for_api,
     cut_clip,
     detect_active_windows,
     group_motion_samples,
@@ -30,9 +35,19 @@ SAMPLE_30M_VIDEO = Path(
     "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/"
     "ed9ec24a-d796-49b6-a6d2-9b1d2737a6f7/scratch/block30.mp4"
 )
+SAMPLE_0630_VIDEO = Path(
+    "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/"
+    "ed9ec24a-d796-49b6-a6d2-9b1d2737a6f7/scratch/block_0630.mp4"
+)
 
 
 class TestPromptAndTimeHelpers(unittest.TestCase):
+    def test_get_api_key_prefers_auth_key_over_api_key(self) -> None:
+        with patch.dict(os.environ, {"GEMINI_AUTH_KEY": "auth_val", "GEMINI_API_KEY": "old_val"}, clear=True):
+            self.assertEqual(get_api_key(), "auth_val")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fallback_val"}, clear=True):
+            self.assertEqual(get_api_key(), "fallback_val")
+
     def test_compute_exact_time_uses_camera_clock_when_close(self) -> None:
         # 05:30:05 + 185s = 05:33:10; reloj cámara marca 05:33:12 (diff 2s <= 90s)
         res = compute_exact_time("05:30:05", 180.0, 5.0, "05:33:12")
@@ -237,7 +252,7 @@ class TestRealVideoIntegration(unittest.TestCase):
         windows, dur_sec = detect_active_windows(SAMPLE_30M_VIDEO, cfg)
         self.assertGreater(dur_sec, 1700.0)
         self.assertGreaterEqual(len(windows), 2)
-        self.assertLessEqual(len(windows), 5)
+        self.assertLessEqual(len(windows), 10)
 
         w0 = windows[0]
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -247,6 +262,40 @@ class TestRealVideoIntegration(unittest.TestCase):
             self.assertTrue(clip_av.is_file())
             self.assertGreater(clip_av.stat().st_size, 100_000)
             with av.open(str(clip_av)) as container:
+                types = [s.type for s in container.streams]
+                self.assertIn("video", types)
+                self.assertIn("audio", types)
+                decoded = 0
+                for frame in container.decode(video=0):
+                    decoded += 1
+                    if decoded >= 5:
+                        break
+                self.assertGreaterEqual(decoded, 5)
+
+    @unittest.skipUnless(SAMPLE_0630_VIDEO.is_file(), "Video con audio 06:30 local no presente")
+    def test_compress_clip_for_api_preserves_real_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw_clip = Path(tmpdir) / "raw_75s.mp4"
+            compact_clip = Path(tmpdir) / "compact_75s.mp4"
+            cut_clip(SAMPLE_0630_VIDEO, raw_clip, 0.0, 75.0, include_audio=True)
+            self.assertGreater(raw_clip.stat().st_size, 9 * 1024 * 1024)
+
+            out_path = compress_clip_for_api(
+                raw_clip,
+                compact_clip,
+                max_size_mb=9.0,
+                target_width=1280,
+                target_fps=2,
+                include_audio=True,
+            )
+            self.assertEqual(out_path, compact_clip)
+            self.assertTrue(compact_clip.is_file())
+            self.assertLess(compact_clip.stat().st_size, 6 * 1024 * 1024)
+
+            audio_report = inspect_audio(compact_clip)
+            self.assertTrue(audio_report.has_stream)
+            self.assertEqual(audio_report.status, "OK")
+            with av.open(str(compact_clip)) as container:
                 types = [s.type for s in container.streams]
                 self.assertIn("video", types)
                 self.assertIn("audio", types)

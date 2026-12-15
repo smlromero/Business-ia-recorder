@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import re
 import unicodedata
 from typing import Any, Dict, List, Optional
@@ -56,6 +55,59 @@ RESPONSE_SCHEMA: Dict[str, Any] = {
         }
     },
     "required": ["eventos"],
+}
+
+
+OPENAI_RESPONSE_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "eventos": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "segundo_en_clip": {"type": "integer"},
+                    "segundo_fin_clip": {"type": "integer"},
+                    "hora_reloj_camara": {"type": "string"},
+                    "tipo_movimiento": {
+                        "type": "string",
+                        "enum": ["VENTA", "INGRESO_MERCADERIA", "EGRESO_CAJA", "REVISAR"],
+                    },
+                    "producto": {"type": "string"},
+                    "categoria": {"type": "string"},
+                    "presentacion": {"type": "string"},
+                    "cantidad": {"type": "number"},
+                    "monto_detectado": {"type": ["number", "null"]},
+                    "metodo_pago": {
+                        "type": "string",
+                        "enum": ["EFECTIVO", "DIGITAL", "NO_VISIBLE"],
+                    },
+                    "confianza": {
+                        "type": "string",
+                        "enum": ["ALTA", "MEDIA", "BAJA"],
+                    },
+                    "notas": {"type": "string"},
+                },
+                "required": [
+                    "segundo_en_clip",
+                    "segundo_fin_clip",
+                    "hora_reloj_camara",
+                    "tipo_movimiento",
+                    "producto",
+                    "categoria",
+                    "presentacion",
+                    "cantidad",
+                    "monto_detectado",
+                    "metodo_pago",
+                    "confianza",
+                    "notas",
+                ],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["eventos"],
+    "additionalProperties": False,
 }
 
 
@@ -140,7 +192,8 @@ def build_analysis_prompt(
         catalog_block = "(Catálogo vacío por ahora: estandariza cada producto nuevo siguiendo 'Categoría + Marca + Presentación')."
 
     audio_note = (
-        "El clip SÍ tiene audio real: escucha con atención montos cobrados, vuelto, nombres de productos a granel o pedidos por el cliente."
+        "El clip SÍ tiene audio real: escucha con atención montos cobrados, vuelto, nombres de productos a granel o pedidos por el cliente. "
+        "IMPORTANTE: distingue conversaciones telefónicas o comentarios informales sobre precios de una VENTA real; solo registra VENTA cuando el cliente efectivamente recibe mercadería y paga o acuerda pago."
         if has_real_audio
         else "AVISO: Este clip NO tiene audio utilizable (cámara en silencio digital). No inventes montos ni sabores/marcas que no se lean visualmente; coloca monto_detectado=null si no es visible y confianza='MEDIA' o 'BAJA'."
     )
@@ -164,7 +217,7 @@ Si un producto coincide con alguno de esta lista, DEBES usar EXACTAMENTE su `nom
 
 REGLAS PARA PRODUCTOS NUEVOS:
 - Si no está en la lista, usa formato normalizado: `Categoría + Marca + Presentación` (por ejemplo: `Gaseosa Coca Cola 500ml`, `Cerveza Pilsen Lata 355ml`, `Snack Chifles Bolsa`).
-- Si es producto a granel sin marca visible, usa `Granel + Producto + Presentación` (ej. `Granel Arroz Bolsa`, `Verdura Cebolla China Atado`).
+- Si es producto a granel sin marca visible, usa `Granel + Producto + Presentación` (ej. `Granel Arroz Bolsa`, `Verdura Cebolla China Atado`, `Verdura Camote Bolsa`).
 - Si no es posible identificarlo ni visualmente ni por audio, usa una descripción honesta corta y marca `confianza: "BAJA"`.
 
 DETECCIÓN DE MOVIMIENTOS Y MÉTODOS DE PAGO:
@@ -177,12 +230,12 @@ DETECCIÓN DE MOVIMIENTOS Y MÉTODOS DE PAGO:
    - `EFECTIVO`: Entrega visible de billetes o monedas, o conteo de cambio/monedas.
    - `NO_VISIBLE`: No se logra confirmar cómo pagó.
 6. QUÉ IGNORAR (NO registrar):
-   - Mascotas (gatos caminando), limpieza del mostrador (trapo amarillo), acomodo rutinario de estantes por el vendedor sin entrega a cliente ni movimiento de dinero.
+   - Mascotas (gatos caminando), limpieza del mostrador (trapo amarillo), acomodo rutinario de estantes por el vendedor sin entrega a cliente ni movimiento de dinero, o conversaciones telefónicas que no terminan en compra.
 7. NUNCA INVENTES DATOS:
    - Si el monto no se ve ni se escucha con certeza, devuelve `monto_detectado: null`.
    - En `hora_reloj_camara`, transcribe la hora `HH:MM:SS` que se lee en la esquina superior izquierda en el instante de la entrega/cobro (o `""` si está ilegible).
 
-Devuelve únicamente JSON válido siguiendo el esquema solicitado."""
+Devuelve únicamente JSON válido con la clave `"eventos"` siguiendo exactamente el esquema solicitado."""
 
 
 def deduplicate_overlap_events(events: List[Dict[str, Any]], window_sec: float = 12.0) -> List[Dict[str, Any]]:
