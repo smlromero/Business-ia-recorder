@@ -45,19 +45,31 @@ Este archivo es la memoria viva del proyecto para que cualquier sesión de Antig
 - **11 columnas exactas (UTF-8 con BOM):**
   `fecha,hora_inicio,hora_fin,duracion_min,tamano_mb,calidad,audio,archivo,ruta_completa,subido_drive,analizado_ia`
 
-## 4. Especificación acordada para Fase 2 (PENDIENTE — Análisis con Gemini + Google Sheets)
+## 4. Estado actual: Fase 2 (GOOGLE SHEET Y ANALIZADOR PROGRAMADOS — pendiente API Key válida y activar audio en Tapo)
 
-### Decisiones confirmadas por el usuario
-1. **Sin catálogo oficial inicial (Catálogo Auto-Aprendido en fase piloto):**
-   - El negocio maneja mucha variedad y aún no tiene catálogo formal.
-   - Antes de analizar cada video, el analizador leerá la pestaña **`Catalogo_Detectado`** del Google Sheets y se la enviará a Gemini con la instrucción estricta de reutilizar nombres/códigos ya registrados y solo agregar productos nuevos normalizados (`Categoría + Marca + Presentación`, estado `AUTO_DETECTADO`) hasta que el usuario los valide como `OFICIAL`.
-2. **Almacenamiento exclusivo en Google Sheets (en Google Drive, CERO base de datos local):**
-   - Archivo único en Google Drive (ej. `Control_Negocio_IA`) con 4 pestañas:
-     - `Movimientos_Caja`: `fecha`, `hora_exacta` (`HH:MM:SS` calculada sumando la `hora_inicio` del bloque `.mp4` + el minuto/segundo del evento y contrastada con el reloj en pantalla de la cámara), `tipo_movimiento` (`VENTA`, `INGRESO_MERCADERIA`, `EGRESO_CAJA`, `REVISAR`), `producto`, `cantidad`, `monto_detectado`, `metodo_pago` (`EFECTIVO`, `DIGITAL`, `NO_VISIBLE`), `confianza` (`ALTA`, `MEDIA`, `BAJA`), `archivo_origen`, `minuto_video`, `notas`.
-     - `Catalogo_Detectado`: `id_producto`, `nombre_estandar`, `categoria`, `presentacion`, `precio_referencia`, `estado` (`AUTO_DETECTADO` / `OFICIAL`), `primera_vez_visto`, `veces_vendido`.
-     - `Resumen_Diario`: totales diarios de ventas, egresos, neto y productos principales.
-     - `Videos_Procesados`: registro de bloques ya analizados para evitar duplicados (y marcar `analizado_ia = SI` en `indice_general.csv`).
-3. **Diseño pensado para no cargar la laptop de 4 GB RAM:**
-   - El módulo de Fase 2 debe ejecutarse preferiblemente en la nube o en otra PC leyendo los videos ya subidos a `gdrive:Grabaciones_Negocio`, utilizando filtrado de tramos vacíos y/o modo eficiente de Gemini API (modelos Flash / Flash-Lite o modo agéntico) para optimizar costo y evitar reprocesamientos.
-4. **Siguiente paso exacto al retomar:**
-   - El usuario avisará cuando tenga grabaciones reales atendiendo en caja para hacer **primero una prueba de calibración con 1 bloque de 30 minutos**, validar calidad visual de productos/audio en caja y afinar el prompt antes de automatizar todo el flujo diario.
+### Recursos creados en Google Drive / Google Sheets
+- **Carpeta Drive `Grabaciones_Negocio`:** `1aPczhh_SsgGGryU2OwWrlxZJQplDapQt`
+- **Google Sheet único `Control_Negocio_IA`** (dentro de `Grabaciones_Negocio/`, locale `es_MX`, zona horaria `America/Lima`):
+  - **Spreadsheet ID:** `11JJzEBCFno73L7HOdcdlp2Hh-4ox9NKla7RzPQjAXGo`
+  - **4 pestañas creadas, formateadas y con validaciones:**
+    - `Movimientos_Caja`: `fecha`, `hora_exacta`, `tipo_movimiento` (`VENTA`, `INGRESO_MERCADERIA`, `EGRESO_CAJA`, `REVISAR`), `producto`, `cantidad`, `monto_detectado`, `metodo_pago` (`EFECTIVO`, `DIGITAL`, `NO_VISIBLE`), `confianza` (`ALTA`, `MEDIA`, `BAJA`), `archivo_origen`, `minuto_video`, `notas`.
+    - `Catalogo_Detectado`: `id_producto`, `nombre_estandar`, `categoria`, `presentacion`, `precio_referencia`, `estado` (`AUTO_DETECTADO` / `OFICIAL`), `primera_vez_visto`, `veces_vendido`.
+    - `Resumen_Diario`: `fecha`, `cant_ventas`, `total_ventas`, `ventas_efectivo`, `ventas_digital`, `total_egresos`, `neto_caja`, `pendientes_revisar`, `productos_principales` (con fórmulas `COUNTIFS`/`SUMIFS`).
+    - `Videos_Procesados`: `archivo`, `fecha_video`, `hora_inicio`, `duracion_min`, `min_activos`, `audio_estado`, `eventos_detectados`, `modelo_ia`, `procesado_en`, `estado`.
+
+### Módulo implementado en el repositorio (`fase2_analizador/`)
+- **`fase2_config.example.json`** (plantilla en Git) y **`fase2_config.json`** (local en `.gitignore`).
+- **`fase2_analizador/motion_filter.py`:** detecta si el `.mp4` trae audio real (`OK`), silencio digital de cámara (`MUDO_CAMARA`, `max_abs <= 16`) o carece de pista (`SIN_PISTA`); filtra bloques vacíos y recorta sin recodificar únicamente ventanas activas (divide tramos largos con solape).
+- **`fase2_analizador/prompt_builder.py`:** prompt calibrado para tienda minorista en Perú (`S/`, Yape/Plin, venta a granel y balanza), `RESPONSE_SCHEMA` JSON estricto, cálculo/contraste de hora exacta con el reloj en pantalla y deduplicación de solapes.
+- **`fase2_analizador/gemini_client.py`:** cliente REST stdlib (`urllib.request`) con subida resumable por chunks de 8 MiB a Gemini Files API, polling `ACTIVE`, reintentos con backoff y borrado del archivo remoto en `finally`.
+- **`fase2_analizador/drive_sync.py` y `sheets_store.py`:** lectura/actualización incremental de `Control_Negocio_IA` y actualización de `analizado_ia = SI` en `indice_general.csv` e `indice_YYYY-MM-DD.csv` (preservando UTF-8 BOM + CRLF).
+- **`fase2_analizador/analyzer.py`:** CLI completo (`python3 -m fase2_analizador`) con `--dry-run`, `--list-only`, `--file`, `--local-video`, `--limit`, `--model`, `--force`.
+
+### Hallazgos de calibración (bloque `caja_2026-12-15_05-30-05_a_06-00-01.mp4`)
+- **Audio:** `TapoGrabador.exe` grabó correctamente la pista `AAC 16 kHz`, pero la cámara Tapo C210 envió silencio digital constante (`-72.4 dBFS`, `max_abs = 8/32768`, `MUDO_CAMARA`). El usuario debe activar **"Grabar sonido"** y subir el micrófono en la app **Tapo**.
+- **Video 2K y filtro de actividad:** de ~30 min del bloque `05:30–06:00`, solo 3 ventanas tuvieron movimiento (~10–11 min activos), reduciendo en ~65% el volumen enviado a Gemini.
+
+### Siguiente paso inmediato al retomar
+1. Guardar una **`GEMINI_API_KEY` válida** de Google AI Studio (la clave ingresada anteriormente devolvió `400 API_KEY_INVALID` contra `generativelanguage.googleapis.com`).
+2. Ejecutar `python3 -m fase2_analizador --file caja_2026-12-15_05-30-05_a_06-00-01.mp4` y luego `python3 -m fase2_analizador` sobre los bloques pendientes (incluyendo el de `06:00–06:30` y los nuevos que ya tengan audio real tras activar el micrófono en la app Tapo).
+
