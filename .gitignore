@@ -1,0 +1,31 @@
+# Secretos y configuraciones locales reales (NUNCA subir a GitHub)
+config.json
+rclone.conf
+client_secret*.json
+.env
+.env.*
+*.key
+*.pem
+credentials*.json
+token*.json
+
+# Binarios compilados y herramientas externas
+*.exe
+*.dll
+*.pdb
+
+# Temporales, logs y scripts administrativos puntuales
+*.tmp
+*.bak
+*.log
+admin_*.ps1
+admin_*result.txt
+
+# Grabaciones, indices locales y estado en vivo
+_en_curso/
+_app/
+logs/
+*.mp4
+indice_*.csv
+estado_actual.json
+stop.signal
