@@ -2,27 +2,49 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import av
+from PIL import Image
 
-from unittest.mock import patch
-import os
-
-from fase2_analizador.config import AnalyzerConfig
-from fase2_analizador.drive_sync import EXPECTED_COLUMNS, parse_index_csv, update_csv_analizado_ia
-from fase2_analizador.gemini_client import get_api_key
+from fase2_analizador.analyzer import PreparedVideo, _coalesce_visual_targets, group_prepared_videos
+from fase2_analizador.config import AnalyzerConfig, load_config
+from fase2_analizador.drive_sync import EXPECTED_COLUMNS, IndexVideoRow, parse_index_csv, update_csv_analizado_ia
+from fase2_analizador.gemini_client import (
+    GeminiClientError,
+    _is_daily_quota_error,
+    _parse_retry_delay_sec,
+    analyze_audio_group,
+    build_batch_request_entry,
+    build_chat_messages,
+    build_chat_payload,
+    get_api_key,
+    write_batch_jsonl,
+)
 from fase2_analizador.motion_filter import (
     ActiveWindow,
+    AudioReport,
+    AudioSegmentMap,
     compress_clip_for_api,
+    concat_second_to_orig_second,
+    crop_to_roi,
     cut_clip,
     detect_active_windows,
+    extract_concat_audio,
+    extract_keyframes,
     group_motion_samples,
     inspect_audio,
+    map_concat_second_to_segment,
 )
 from fase2_analizador.prompt_builder import (
+    AUDIO_STEP1_RESPONSE_SCHEMA,
+    build_static_system_prompt,
     compute_exact_time,
     deduplicate_overlap_events,
     format_video_minute_range,
@@ -79,6 +101,7 @@ class TestPromptAndTimeHelpers(unittest.TestCase):
     def test_deduplicate_overlap_events(self) -> None:
         events = [
             {
+                "_archivo": "caja_1.mp4",
                 "_abs_start_sec": 357.0,
                 "tipo_movimiento": "VENTA",
                 "producto": "Gaseosa Coca Cola 500ml",
@@ -87,6 +110,7 @@ class TestPromptAndTimeHelpers(unittest.TestCase):
                 "notas": "corto",
             },
             {
+                "_archivo": "caja_1.mp4",
                 "_abs_start_sec": 359.0,
                 "tipo_movimiento": "VENTA",
                 "producto": "Gaseosa Coca-Cola 500ml",
@@ -99,6 +123,151 @@ class TestPromptAndTimeHelpers(unittest.TestCase):
         self.assertEqual(len(deduped), 1)
         self.assertEqual(deduped[0]["monto_detectado"], 3.5)
         self.assertEqual(deduped[0]["confianza"], "ALTA")
+
+    def test_build_static_system_prompt_deterministic_order(self) -> None:
+        items_a = [
+            {"id_producto": "PROD-0002", "nombre_estandar": "Cerveza Pilsen 355ml", "categoria": "Licores", "presentacion": "Lata", "estado": "OFICIAL"},
+            {"id_producto": "PROD-0001", "nombre_estandar": "Verdura Camote Bolsa", "categoria": "Verduras", "presentacion": "Bolsa", "estado": "AUTO_DETECTADO", "precio_referencia": "7.00"},
+        ]
+        items_b = [items_a[1], items_a[0]]
+        prompt_a = build_static_system_prompt(items_a, "S/")
+        prompt_b = build_static_system_prompt(items_b, "S/")
+        self.assertEqual(prompt_a, prompt_b)
+        self.assertLess(prompt_a.index("Verdura Camote Bolsa"), prompt_a.index("Cerveza Pilsen 355ml"))
+
+
+class TestGemini4ConfigAndFallback(unittest.TestCase):
+    def test_gemini4_payload_omits_temperature_and_sets_flex(self) -> None:
+        msgs = build_chat_messages([{"type": "text", "text": "hola"}], system_prompt="sys")
+        payload_g4 = build_chat_payload(
+            model="gemini-4-hydrogen",
+            messages=msgs,
+            response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+            reasoning_effort="high",
+            service_tier="flex",
+        )
+        self.assertNotIn("temperature", payload_g4)
+        self.assertEqual(payload_g4["reasoning_effort"], "high")
+        self.assertEqual(payload_g4["service_tier"], "flex")
+        self.assertEqual(payload_g4["messages"][0]["role"], "system")
+
+        payload_g3 = build_chat_payload(model="gemini-3.6-flash", messages=msgs, reasoning_effort="low")
+        self.assertIn("temperature", payload_g3)
+
+    def test_free_to_paid_flex_fallback_on_429(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_mp3 = Path(tmpdir) / "test.mp3"
+            dummy_mp3.write_bytes(b"ID3" + b"\x00" * 128)
+
+            calls = []
+
+            def fake_http(method: str, url: str, api_key: str, payload=None, timeout: int = 180):
+                calls.append((api_key, payload.get("service_tier") if payload else None, timeout))
+                if api_key == "free_k":
+                    raise GeminiClientError("Error HTTP 429 quota", status_code=429)
+                return {
+                    "choices": [{"message": {"content": '{"eventos": []}'}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 150},
+                }
+
+            with patch.dict(
+                os.environ,
+                {"GEMINI_AUTH_KEY": "free_k", "GEMINI_PAID_API_KEY": "paid_k"},
+                clear=True,
+            ), patch("fase2_analizador.gemini_client._http_json", side_effect=fake_http):
+                res = analyze_audio_group(
+                    audio_path=dummy_mp3,
+                    audio_format="mp3",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+                    model="gemini-4-hydrogen",
+                    reasoning_effort="high",
+                    service_tier="standard",
+                    paid_service_tier="flex",
+                )
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][:2], ("free_k", None))
+            self.assertEqual(calls[1][:2], ("paid_k", "flex"))
+            self.assertEqual(res.key_source, "paid")
+            self.assertEqual(res.tier_used, "flex")
+            self.assertEqual(res.usage["reasoning_tokens"], 40)
+
+    def test_build_and_write_batch_jsonl(self) -> None:
+        msgs = build_chat_messages([{"type": "text", "text": "audio"}], system_prompt="sys")
+        entry = build_batch_request_entry(
+            custom_id="grupo_01",
+            model="gemini-4-hydrogen",
+            messages=msgs,
+            response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+            reasoning_effort="high",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dst = write_batch_jsonl([entry], Path(tmpdir) / "batch.jsonl")
+            lines = dst.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            parsed = json.loads(lines[0])
+            self.assertEqual(parsed["custom_id"], "grupo_01")
+            self.assertEqual(parsed["url"], "/v1/chat/completions")
+            self.assertNotIn("temperature", parsed["body"])
+
+    def test_config_reads_roi_and_thinking_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_p = Path(tmpdir) / "cfg.json"
+            cfg_p.write_text(
+                json.dumps(
+                    {
+                        "roiBox": [0.4, 0.02, 0.98, 0.57],
+                        "thinkingLevel": "high",
+                        "groupHours": 2.0,
+                        "videoFps": 0.5,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(str(cfg_p))
+            self.assertEqual(cfg.roi_box, [0.4, 0.02, 0.98, 0.57])
+            self.assertEqual(cfg.reasoning_effort, "high")
+            self.assertAlmostEqual(cfg.video_fps, 0.5)
+
+    def test_parse_retry_delay_sec(self) -> None:
+        self.assertAlmostEqual(_parse_retry_delay_sec('{"retryDelay": "42s"}'), 42.0)
+        self.assertAlmostEqual(_parse_retry_delay_sec("Please retry in 18.5s."), 18.5)
+        self.assertIsNone(_parse_retry_delay_sec('{"error": "rate limit"}'))
+
+    def test_daily_quota_error_fails_fast_without_sleeping(self) -> None:
+        daily_body = (
+            '{"error": {"code": 429, "message": "Generate content requests per day limit exceeded on Free Tier. '
+            'Please retry in 10h48m7.0111973s.", "status": "RESOURCE_EXHAUSTED"}}'
+        )
+        minute_body = '{"error": {"code": 429, "message": "Quota exceeded per minute. Please retry in 18s."}}'
+        self.assertTrue(_is_daily_quota_error(daily_body))
+        self.assertFalse(_is_daily_quota_error(minute_body))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_mp3 = Path(tmpdir) / "test.mp3"
+            dummy_mp3.write_bytes(b"ID3" + b"\x00" * 128)
+            calls = 0
+
+            def fake_http(method: str, url: str, api_key: str, payload=None, timeout: int = 120):
+                nonlocal calls
+                calls += 1
+                raise GeminiClientError("Error HTTP 429", status_code=429, body=daily_body)
+
+            with patch.dict(os.environ, {"GEMINI_AUTH_KEY": "free_k"}, clear=True), patch(
+                "fase2_analizador.gemini_client._http_json", side_effect=fake_http
+            ), patch("fase2_analizador.gemini_client.time.sleep") as mock_sleep:
+                with self.assertRaises(GeminiClientError):
+                    analyze_audio_group(
+                        audio_path=dummy_mp3,
+                        audio_format="mp3",
+                        system_prompt="sys",
+                        user_prompt="usr",
+                        response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+                        model="gemini-4-hydrogen",
+                    )
+            self.assertEqual(calls, 1)
+            mock_sleep.assert_not_called()
 
 
 class TestCatalogAndSummaryLogic(unittest.TestCase):
@@ -164,13 +333,10 @@ class TestCatalogAndSummaryLogic(unittest.TestCase):
 
         updates, new_rows, snapshot = plan_catalog_updates(existing, events, "2026-12-15")
         self.assertEqual(len(updates), 2)
-        # PROD-0001 mantiene OFICIAL y 3.50, incrementa veces_vendido a 5
         self.assertEqual(updates[0]["range"], "Catalogo_Detectado!E2:H2")
         self.assertEqual(updates[0]["data"][0], [3.5, "OFICIAL", "2026-12-14", 5])
-        # PROD-0002 actualiza precio a 2.0 y veces_vendido a 2
         self.assertEqual(updates[1]["range"], "Catalogo_Detectado!E3:H3")
         self.assertEqual(updates[1]["data"][0], [2.0, "AUTO_DETECTADO", "2026-12-14", 2])
-        # Nuevo producto PROD-0003 creado (EGRESO_CAJA ignorado en catálogo)
         self.assertEqual(len(new_rows), 1)
         self.assertEqual(new_rows[0][0], "PROD-0003")
         self.assertEqual(new_rows[0][1], "Granel Arroz Bolsa")
@@ -211,7 +377,7 @@ class TestCsvIndexPreservation(unittest.TestCase):
         self.assertEqual(parsed[0].duracion_min, 29.94)
 
 
-class TestMotionGrouping(unittest.TestCase):
+class TestMotionRoiAndGrouping(unittest.TestCase):
     def test_group_motion_samples_merges_and_splits(self) -> None:
         cfg = AnalyzerConfig(
             motion_sample_step_sec=3,
@@ -236,8 +402,64 @@ class TestMotionGrouping(unittest.TestCase):
         self.assertGreaterEqual(len(windows), 3)
         self.assertAlmostEqual(windows[0].start_sec, 20.0)
         self.assertAlmostEqual(windows[0].end_sec, 43.0)
-        # Verificar solape de 5s en la ventana dividida
         self.assertAlmostEqual(windows[1].end_sec - windows[2].start_sec, 5.0)
+
+    def test_crop_to_roi_dimensions(self) -> None:
+        img = Image.new("L", (160, 90), color=0)
+        cropped = crop_to_roi(img, [0.40, 0.02, 0.98, 0.57])
+        self.assertEqual(cropped.size, (93, 49))
+        self.assertEqual(crop_to_roi(img, None).size, (160, 90))
+
+    def test_group_prepared_videos_respects_hours_and_active_caps(self) -> None:
+        def make_pv(hora: str, act_min: float) -> PreparedVideo:
+            row = IndexVideoRow(
+                fecha="2026-12-15",
+                hora_inicio=hora,
+                hora_fin=hora,
+                duracion_min=30.0,
+                tamano_mb=250.0,
+                calidad="2K",
+                audio="SI",
+                archivo=f"caja_{hora}.mp4",
+                ruta_completa="",
+                subido_drive="SI",
+                analizado_ia="PENDIENTE",
+            )
+            return PreparedVideo(
+                row=row,
+                video_dir=Path("/tmp"),
+                video_path=Path(f"/tmp/{row.archivo}"),
+                audio=AudioReport(True, "OK", -10.0, -25.0, 10000, 16000),
+                windows=[ActiveWindow(0.0, act_min * 60.0, 20.0, 10)],
+                duration_sec=1800.0,
+                actual_dur_min=30.0,
+                active_minutes=act_min,
+                start_dt=datetime.strptime(f"2026-12-15 {hora}", "%Y-%m-%d %H:%M:%S"),
+            )
+
+        # 5 videos con poca actividad: 4 entran en 2.0h (06:30..08:30), el 5to excede 2h
+        vids_time = [make_pv(h, 2.0) for h in ("06:30:00", "07:00:00", "07:30:00", "08:00:00", "08:30:00")]
+        g_time = group_prepared_videos(vids_time, group_hours=2.0, max_active_min=18.0)
+        self.assertEqual([len(g) for g in g_time], [4, 1])
+
+        # Videos con mucha actividad (10 min c/u): el tope max_active_min=18 parte en 1 por grupo
+        vids_busy = [make_pv(h, 10.0) for h in ("10:00:00", "10:30:00")]
+        g_busy = group_prepared_videos(vids_busy, group_hours=2.0, max_active_min=18.0)
+        self.assertEqual([len(g) for g in g_busy], [1, 1])
+
+    def test_coalesce_visual_targets_merges_overlapping_silent_bursts(self) -> None:
+        s1 = AudioSegmentMap("S1", 1, "b.mp4", "2026-12-15", "06:30:01", Path("/tmp/b.mp4"), 10.0, 90.0)
+        s6 = AudioSegmentMap("S6", 6, "b.mp4", "2026-12-15", "06:30:01", Path("/tmp/b.mp4"), 1498.0, 1648.0)
+        s7 = AudioSegmentMap("S7", 7, "b.mp4", "2026-12-15", "06:30:01", Path("/tmp/b.mp4"), 1638.0, 1732.0)
+        targets = [
+            (s1, 14.0, 35.0, {"producto": "Gaseosa"}),
+            (s1, 45.0, 70.0, {"producto": "Snack"}),
+            (s6, 1508.0, 1543.0, None),
+            (s7, 1648.0, 1683.0, None),
+        ]
+        coalesced = _coalesce_visual_targets(targets)
+        self.assertEqual(len(coalesced), 3)
+        self.assertEqual([c[0].segment_id for c in coalesced], ["S1", "S1", "S6"])
 
 
 @unittest.skipUnless(SAMPLE_30M_VIDEO.is_file(), "Video de calibración local no presente")
@@ -256,7 +478,6 @@ class TestRealVideoIntegration(unittest.TestCase):
 
         w0 = windows[0]
         with tempfile.TemporaryDirectory() as tmpdir:
-            # Probar recorte con audio y solo video para asegurar mux válido en ambos modos
             clip_av = Path(tmpdir) / "clip_av.mp4"
             cut_clip(SAMPLE_30M_VIDEO, clip_av, w0.start_sec, min(w0.end_sec, w0.start_sec + 35.0), include_audio=True)
             self.assertTrue(clip_av.is_file())
@@ -295,13 +516,48 @@ class TestRealVideoIntegration(unittest.TestCase):
             audio_report = inspect_audio(compact_clip)
             self.assertTrue(audio_report.has_stream)
             self.assertEqual(audio_report.status, "OK")
-            with av.open(str(compact_clip)) as container:
-                types = [s.type for s in container.streams]
-                self.assertIn("video", types)
-                self.assertIn("audio", types)
-                decoded = 0
-                for frame in container.decode(video=0):
-                    decoded += 1
-                    if decoded >= 5:
-                        break
-                self.assertGreaterEqual(decoded, 5)
+
+    @unittest.skipUnless(SAMPLE_0630_VIDEO.is_file(), "Video con audio 06:30 local no presente")
+    def test_roi_detection_compress_05fps_concat_audio_and_keyframes(self) -> None:
+        cfg_roi = AnalyzerConfig(roi_box=[0.40, 0.02, 0.98, 0.57], motion_threshold_rms=11.0)
+        windows_roi, _ = detect_active_windows(SAMPLE_0630_VIDEO, cfg_roi)
+        self.assertGreaterEqual(len(windows_roi), 2)
+        self.assertLessEqual(len(windows_roi), 10)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            raw_clip = tmp / "raw_25s.mp4"
+            cut_clip(SAMPLE_0630_VIDEO, raw_clip, 25.0, 50.0, include_audio=True)
+
+            # 1. Compresión 1.0 FPS vs 0.5 FPS conservando audio OK
+            mp4_1 = compress_clip_for_api(raw_clip, tmp / "c1.mp4", max_size_mb=9.0, target_fps=1.0, include_audio=True, force_reencode=True)
+            mp4_05 = compress_clip_for_api(raw_clip, tmp / "c05.mp4", max_size_mb=9.0, target_fps=0.5, include_audio=True, force_reencode=True)
+            self.assertLess(mp4_05.stat().st_size, mp4_1.stat().st_size)
+            self.assertEqual(inspect_audio(mp4_05).status, "OK")
+            with av.open(str(mp4_05)) as container:
+                self.assertIn("video", [s.type for s in container.streams])
+                self.assertGreaterEqual(sum(1 for _ in container.decode(video=0)), 5)
+
+            # 2. Concatenación MP3 multiparte + mapeo inverso
+            segs = [
+                AudioSegmentMap("S1", 1, "a.mp4", "2026-12-15", "06:30:01", SAMPLE_0630_VIDEO, 28.0, 42.0),
+                AudioSegmentMap("S2", 2, "b.mp4", "2026-12-15", "07:00:01", SAMPLE_0630_VIDEO, 1140.0, 1155.0),
+            ]
+            mp3_path, mapped = extract_concat_audio(segs, tmp / "grupo.mp3", gap_sec=1.0, audio_format="mp3")
+            self.assertTrue(mp3_path.is_file())
+            self.assertGreater(mp3_path.stat().st_size, 15_000)
+            self.assertAlmostEqual(mapped[0].concat_start_sec, 0.0, delta=0.2)
+            self.assertGreater(mapped[1].concat_start_sec, mapped[0].concat_end_sec)
+
+            s_hit = map_concat_second_to_segment(mapped[1].concat_start_sec + 3.0, mapped)
+            self.assertIsNotNone(s_hit)
+            assert s_hit is not None
+            self.assertEqual(s_hit.segment_id, "S2")
+            self.assertAlmostEqual(concat_second_to_orig_second(mapped[1].concat_start_sec + 3.0, s_hit), 1143.0, delta=0.5)
+
+            # 3. Extracción de keyframes nítidos
+            kfs = extract_keyframes(SAMPLE_0630_VIDEO, 28.0, 48.0, tmp / "kfs", count=4, max_width=1280)
+            self.assertEqual(len(kfs), 4)
+            self.assertTrue(all(p.is_file() and p.stat().st_size > 10_000 for _, p in kfs))
+            with Image.open(kfs[0][1]) as im:
+                self.assertEqual(im.width, 1280)

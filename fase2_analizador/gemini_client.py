@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import re
 import socket
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import urllib.error
 import urllib.request
+import uuid
 
 
 OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -20,18 +22,76 @@ OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 class GeminiClientError(RuntimeError):
     """Error controlado al comunicarse con Gemini API."""
 
+    def __init__(self, message: str, status_code: Optional[int] = None, body: str = ""):
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
 
-def get_api_key(explicit_key: Optional[str] = None) -> str:
+
+@dataclass
+class GeminiCallResult:
+    data: Dict[str, Any]
+    model_used: str
+    tier_used: str
+    key_source: str
+    usage: Dict[str, int] = field(default_factory=dict)
+    latency_sec: float = 0.0
+
+
+def resolve_api_keys(explicit_key: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    """Devuelve `(free_key, paid_key)` leyendo entorno (`GEMINI_AUTH_KEY`, `GEMINI_API_KEY`, `GEMINI_PAID_API_KEY`)."""
     if explicit_key is not None and explicit_key.strip():
-        return explicit_key.strip()
+        return explicit_key.strip(), None
+    free_key: Optional[str] = None
     for var_name in ("GEMINI_AUTH_KEY", "GEMINI_API_KEY"):
         val = os.environ.get(var_name, "").strip()
         if val:
-            return val
+            free_key = val
+            break
+    paid_key = os.environ.get("GEMINI_PAID_API_KEY", "").strip() or None
+    return free_key, paid_key
+
+
+def get_api_key(explicit_key: Optional[str] = None) -> str:
+    free_key, paid_key = resolve_api_keys(explicit_key)
+    key = free_key or paid_key
+    if key:
+        return key
     raise GeminiClientError(
-        "Falta la variable de entorno GEMINI_AUTH_KEY (o GEMINI_API_KEY). "
+        "Falta la variable de entorno GEMINI_AUTH_KEY (o GEMINI_API_KEY / GEMINI_PAID_API_KEY). "
         "Guárdala antes de ejecutar el análisis con IA."
     )
+
+
+def _http_request_raw(
+    method: str,
+    url: str,
+    api_key: str,
+    data: Optional[bytes] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 180,
+) -> bytes:
+    req_headers = {"Authorization": f"Bearer {api_key}"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise GeminiClientError(
+            f"Error HTTP {exc.code} de Gemini API: {body[:1200]}",
+            status_code=exc.code,
+            body=body,
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+        reason = getattr(exc, "reason", str(exc))
+        raise GeminiClientError(f"Error de red/timeout conectando con Gemini API: {reason}") from exc
 
 
 def _http_json(
@@ -42,37 +102,46 @@ def _http_json(
     timeout: int = 180,
 ) -> Dict[str, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-    }
-    if data is not None:
-        headers["Content-Type"] = "application/json"
+    headers = {"Content-Type": "application/json"} if data is not None else None
+    raw_bytes = _http_request_raw(method, url, api_key, data=data, headers=headers, timeout=timeout)
+    raw = raw_bytes.decode("utf-8")
+    return json.loads(raw) if raw else {}
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as exc:
-        body = ""
-        try:
-            body = exc.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        raise GeminiClientError(f"Error HTTP {exc.code} de Gemini API: {body[:400]}") from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
-        reason = getattr(exc, "reason", str(exc))
-        raise GeminiClientError(f"Error de red/timeout conectando con Gemini API: {reason}") from exc
+
+def _http_multipart_file(
+    url: str,
+    api_key: str,
+    file_path: Path,
+    purpose: str = "batch",
+    timeout: int = 180,
+) -> Dict[str, Any]:
+    boundary = f"----AntigravityBoundary{uuid.uuid4().hex}"
+    file_bytes = file_path.read_bytes()
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\n{purpose}\r\n".encode("utf-8"),
+        (
+            f"--{boundary}\r\n"
+            f"Content-Disposition: form-data; name=\"file\"; filename=\"{file_path.name}\"\r\n"
+            f"Content-Type: application/jsonl\r\n\r\n"
+        ).encode("utf-8"),
+        file_bytes,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    body = b"".join(parts)
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    raw_bytes = _http_request_raw("POST", url, api_key, data=body, headers=headers, timeout=timeout)
+    raw = raw_bytes.decode("utf-8")
+    return json.loads(raw) if raw else {}
 
 
 def validate_api_key(api_key: Optional[str] = None) -> None:
-    """Comprueba rápidamente que la clave sea aceptada por /v1beta/openai/models."""
+    """Comprueba rápidamente que al menos una clave configurada sea aceptada por `/v1beta/openai/models`."""
     key = get_api_key(api_key)
     try:
         _http_json("GET", f"{OPENAI_BASE_URL}/models", key, timeout=25)
     except GeminiClientError as exc:
         msg = str(exc)
-        if any(code in msg for code in ("API_KEY_INVALID", "Error HTTP 400", "Error HTTP 401", "Error HTTP 403")):
+        if exc.status_code in (400, 401, 403) or "API_KEY_INVALID" in msg:
             raise GeminiClientError(
                 "La clave GEMINI_AUTH_KEY/GEMINI_API_KEY configurada fue rechazada por Gemini API. "
                 "Verifica que esté activa en Google AI Studio y sin espacios."
@@ -86,91 +155,77 @@ def _strip_code_fences(text: str) -> str:
     return m.group(1).strip() if m else cleaned
 
 
-def analyze_video_clip(
-    file_path: str | Path,
-    prompt: str,
-    response_schema: Dict[str, Any],
-    model: str = "gemini-3.6-flash",
-    reasoning_effort: str = "low",
-    api_key: Optional[str] = None,
+def _extract_usage(resp_json: Dict[str, Any]) -> Dict[str, int]:
+    usage = resp_json.get("usage") or {}
+    prompt_t = int(usage.get("prompt_tokens", 0) or 0)
+    comp_t = int(usage.get("completion_tokens", 0) or 0)
+    total_t = int(usage.get("total_tokens", 0) or (prompt_t + comp_t))
+    p_details = usage.get("prompt_tokens_details") or {}
+    c_details = usage.get("completion_tokens_details") or {}
+    cached_t = int(p_details.get("cached_tokens", 0) or 0)
+    reasoning_t = int(c_details.get("reasoning_tokens", 0) or 0)
+    if reasoning_t == 0 and total_t > (prompt_t + comp_t):
+        reasoning_t = max(0, total_t - prompt_t - comp_t)
+    return {
+        "prompt_tokens": prompt_t,
+        "cached_tokens": cached_t,
+        "completion_tokens": comp_t,
+        "reasoning_tokens": reasoning_t,
+        "total_tokens": total_t,
+    }
+
+
+def build_chat_messages(
+    user_parts: List[Dict[str, Any]],
+    system_prompt: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    messages: List[Dict[str, Any]] = []
+    if system_prompt and system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt.strip()})
+    messages.append({"role": "user", "content": user_parts})
+    return messages
+
+
+def build_chat_payload(
+    model: str,
+    messages: List[Dict[str, Any]],
+    response_schema: Optional[Dict[str, Any]] = None,
+    reasoning_effort: str = "high",
+    service_tier: Optional[str] = None,
+    use_strict_schema: bool = True,
 ) -> Dict[str, Any]:
-    """Envía un clip MP4 inline (base64) a `/v1beta/openai/chat/completions` y devuelve JSON parseado."""
-    key = get_api_key(api_key)
-    path = Path(file_path)
-    if not path.is_file():
-        raise GeminiClientError(f"No existe el archivo a analizar: {path}")
-    file_size = path.stat().st_size
-    if file_size <= 0:
-        raise GeminiClientError(f"El archivo a analizar está vacío: {path}")
-
-    video_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
-
-    def build_payload(use_strict_schema: bool) -> Dict[str, Any]:
-        fmt: Dict[str, Any] = (
-            {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "eventos_caja",
-                    "strict": True,
-                    "schema": response_schema,
-                },
-            }
-            if use_strict_schema
-            else {"type": "json_object"}
-        )
-        body: Dict[str, Any] = {
-            "model": model,
-            "temperature": 0.1,
-            "response_format": fmt,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:video/mp4;base64,{video_b64}"},
-                        },
-                    ],
-                }
-            ],
+    """Construye payload para `/v1beta/openai/chat/completions` compatible con Gemini 3 y Gemini 4."""
+    model_clean = (model or "gemini-4-hydrogen").strip()
+    fmt: Dict[str, Any] = (
+        {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "eventos_caja",
+                "strict": True,
+                "schema": response_schema,
+            },
         }
-        if reasoning_effort and "lite" not in model.lower():
-            body["reasoning_effort"] = reasoning_effort
-        return body
+        if (response_schema is not None and use_strict_schema)
+        else {"type": "json_object"}
+    )
+    body: Dict[str, Any] = {
+        "model": model_clean,
+        "response_format": fmt,
+        "messages": messages,
+    }
+    # Gemini 4 ignora/desaconseja sampling params (temperature); solo usar en modelos anteriores
+    if not model_clean.lower().startswith("gemini-4"):
+        body["temperature"] = 0.1
+    effort = (reasoning_effort or "").strip().lower()
+    if effort and "lite" not in model_clean.lower():
+        body["reasoning_effort"] = effort
+    tier = (service_tier or "").strip().lower()
+    if tier == "flex":
+        body["service_tier"] = "flex"
+    return body
 
-    url = f"{OPENAI_BASE_URL}/chat/completions"
-    backoffs = [3, 8, 15]
-    use_strict = True
-    last_exc: Optional[Exception] = None
-    resp_json: Optional[Dict[str, Any]] = None
 
-    attempt = 0
-    while attempt <= len(backoffs):
-        try:
-            resp_json = _http_json("POST", url, key, payload=build_payload(use_strict), timeout=180)
-            break
-        except GeminiClientError as exc:
-            last_exc = exc
-            msg = str(exc)
-            if use_strict and "Error HTTP 400" in msg and (
-                "response_format" in msg or "json_schema" in msg or "schema" in msg.lower()
-            ):
-                use_strict = False
-                continue
-            retryable = any(
-                token in msg
-                for token in ("HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "Error de red/timeout")
-            )
-            if retryable and attempt < len(backoffs):
-                time.sleep(backoffs[attempt])
-                attempt += 1
-                continue
-            raise
-
-    if resp_json is None:
-        raise GeminiClientError(str(last_exc or "Error desconocido en chat/completions"))
-
+def _parse_chat_json_response(resp_json: Dict[str, Any]) -> Dict[str, Any]:
     choices = resp_json.get("choices", [])
     if not choices:
         raise GeminiClientError(f"Gemini no devolvió choices: {resp_json}")
@@ -191,4 +246,388 @@ def analyze_video_clip(
         raise GeminiClientError(f"Gemini no devolvió JSON válido: {cleaned[:300]}") from exc
     if not isinstance(parsed, dict):
         raise GeminiClientError(f"Se esperaba objeto JSON con 'eventos': {cleaned[:300]}")
+    return parsed
+
+
+def _is_retryable_error(exc: GeminiClientError) -> bool:
+    if exc.status_code in (429, 500, 502, 503, 504):
+        return True
+    msg = str(exc)
+    return any(
+        token in msg
+        for token in ("HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "Error de red/timeout")
+    )
+
+
+def _parse_retry_delay_sec(body: str) -> Optional[float]:
+    text = body or ""
+    m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', text, flags=re.IGNORECASE)
+    if not m:
+        m = re.search(r"Please retry in\s+(\d+(?:\.\d+)?)s", text, flags=re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def _extract_quota_hint(body: str) -> str:
+    text = (body or "").replace("\\n", "\n")
+    m = re.search(r'(Quota exceeded for metric:[^\r\n"]+)', text, flags=re.IGNORECASE)
+    if not m:
+        return ""
+    hint = m.group(1).strip()
+    return (hint[:177] + "...") if len(hint) > 180 else hint
+
+
+def _is_daily_quota_error(body: str) -> bool:
+    text = body or ""
+    if re.search(
+        r"(per\s+day|PerDay|GenerateRequestsPerDay|Please retry in\s+\d+h)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    delay_s = _parse_retry_delay_sec(text)
+    return delay_s is not None and delay_s > 300.0
+
+
+def _call_chat_completions(
+    messages: List[Dict[str, Any]],
+    response_schema: Optional[Dict[str, Any]],
+    model: str = "gemini-4-hydrogen",
+    reasoning_effort: str = "high",
+    api_key: Optional[str] = None,
+    service_tier: str = "standard",
+    paid_service_tier: str = "flex",
+    allow_standard_fallback: bool = False,
+    fallback_model: str = "",
+) -> GeminiCallResult:
+    """Ejecuta `chat/completions` con reintentos, soporte Flex y fallback automático Free -> Paid."""
+    free_key, paid_key = resolve_api_keys(api_key)
+    if not free_key and not paid_key:
+        raise GeminiClientError(
+            "Falta GEMINI_AUTH_KEY / GEMINI_API_KEY / GEMINI_PAID_API_KEY en variables de entorno."
+        )
+
+    req_tier_clean = (service_tier or "standard").strip().lower()
+    paid_tier_clean = (paid_service_tier or "flex").strip().lower()
+
+    # Construir rutas ordenadas: (api_key, key_source, tier, model_name, timeout)
+    routes: List[Tuple[str, str, str, str, int]] = []
+    if req_tier_clean == "flex":
+        primary_key = paid_key or free_key
+        primary_src = "paid" if paid_key else "free"
+        assert primary_key is not None
+        routes.append((primary_key, primary_src, "flex", model, 600))
+        if allow_standard_fallback:
+            routes.append((primary_key, primary_src, "standard", model, 120))
+    else:
+        if free_key is not None:
+            routes.append((free_key, "free", "standard", model, 120))
+            if paid_key is not None:
+                eff_paid_tier = "flex" if paid_tier_clean == "flex" else "standard"
+                routes.append((paid_key, "paid", eff_paid_tier, model, 600 if eff_paid_tier == "flex" else 120))
+                if eff_paid_tier == "flex" and allow_standard_fallback:
+                    routes.append((paid_key, "paid", "standard", model, 120))
+        elif paid_key is not None:
+            eff_paid_tier = "flex" if paid_tier_clean == "flex" else "standard"
+            routes.append((paid_key, "paid", eff_paid_tier, model, 600 if eff_paid_tier == "flex" else 120))
+            if eff_paid_tier == "flex" and allow_standard_fallback:
+                routes.append((paid_key, "paid", "standard", model, 120))
+
+    fb_model = (fallback_model or "").strip()
+    if fb_model and fb_model != model:
+        fb_key = routes[-1][0]
+        fb_src = routes[-1][1]
+        fb_tier = routes[-1][2]
+        routes.append((fb_key, fb_src, fb_tier, fb_model, 120))
+
+    url = f"{OPENAI_BASE_URL}/chat/completions"
+    backoffs_429 = [20, 40, 65, 65]
+    backoffs_5xx = [5, 12, 25, 45]
+    last_exc: Optional[Exception] = None
+
+    for route_idx, (r_key, r_src, r_tier, r_model, r_timeout) in enumerate(routes):
+        if route_idx > 0:
+            print(f"    [Fallback API] Cambiando a clave {r_src.upper()} ({r_model}, tier={r_tier})...")
+        use_strict = response_schema is not None
+        attempt = 0
+        while True:
+            payload = build_chat_payload(
+                model=r_model,
+                messages=messages,
+                response_schema=response_schema,
+                reasoning_effort=reasoning_effort,
+                service_tier=r_tier if r_tier == "flex" else None,
+                use_strict_schema=use_strict,
+            )
+            t0 = time.monotonic()
+            try:
+                resp_json = _http_json("POST", url, r_key, payload=payload, timeout=r_timeout)
+                latency = round(time.monotonic() - t0, 2)
+                parsed = _parse_chat_json_response(resp_json)
+                return GeminiCallResult(
+                    data=parsed,
+                    model_used=r_model,
+                    tier_used=r_tier,
+                    key_source=r_src,
+                    usage=_extract_usage(resp_json),
+                    latency_sec=latency,
+                )
+            except GeminiClientError as exc:
+                last_exc = exc
+                msg = str(exc)
+                if use_strict and exc.status_code == 400 and (
+                    "response_format" in msg or "json_schema" in msg or "schema" in msg.lower()
+                ):
+                    use_strict = False
+                    continue
+                # En 429 con clave Paid disponible para fallback, saltar directo sin agotar todos los sleeps
+                if exc.status_code == 429 and r_src == "free" and route_idx + 1 < len(routes):
+                    break
+                if exc.status_code == 429 and _is_daily_quota_error(exc.body):
+                    hint = _extract_quota_hint(exc.body)
+                    print(
+                        f"    [Cuota diaria agotada] {r_src.upper()}/{r_model}: "
+                        f"{hint or 'límite diario RPD alcanzado'}; omitiendo reintentos."
+                    )
+                    break
+                cur_backoffs = backoffs_429 if exc.status_code == 429 else backoffs_5xx
+                if _is_retryable_error(exc) and attempt < len(cur_backoffs):
+                    if exc.status_code == 429:
+                        retry_s = _parse_retry_delay_sec(exc.body)
+                        wait_s = min(
+                            90.0,
+                            max(
+                                float(cur_backoffs[attempt]),
+                                (retry_s + 3.0) if retry_s is not None else 0.0,
+                            ),
+                        )
+                        hint = _extract_quota_hint(exc.body)
+                    else:
+                        wait_s = float(cur_backoffs[attempt])
+                        hint = ""
+                    hint_part = f" | {hint}" if hint else ""
+                    print(
+                        f"    [Reintento {attempt + 1}/{len(cur_backoffs)}] "
+                        f"{r_src.upper()}/{r_tier} ({exc.status_code or 'RED'}): esperando {wait_s:.0f}s...{hint_part}"
+                    )
+                    time.sleep(wait_s)
+                    attempt += 1
+                    continue
+                break
+
+    raise GeminiClientError(str(last_exc or "Error desconocido en chat/completions"))
+
+
+def analyze_video_clip(
+    file_path: str | Path,
+    prompt: str,
+    response_schema: Dict[str, Any],
+    model: str = "gemini-4-hydrogen",
+    reasoning_effort: str = "high",
+    api_key: Optional[str] = None,
+    system_prompt: Optional[str] = None,
+    service_tier: str = "standard",
+    paid_service_tier: str = "flex",
+    allow_standard_fallback: bool = False,
+    fallback_model: str = "",
+    return_meta: bool = False,
+) -> Any:
+    """Envía un clip MP4 inline (base64) a `/v1beta/openai/chat/completions`."""
+    path = Path(file_path)
+    if not path.is_file():
+        raise GeminiClientError(f"No existe el archivo a analizar: {path}")
+    file_size = path.stat().st_size
+    if file_size <= 0:
+        raise GeminiClientError(f"El archivo a analizar está vacío: {path}")
+
+    video_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    user_parts: List[Dict[str, Any]] = [
+        {"type": "text", "text": prompt},
+        {
+            "type": "image_url",
+            "image_url": {"url": f"data:video/mp4;base64,{video_b64}"},
+        },
+    ]
+    messages = build_chat_messages(user_parts, system_prompt=system_prompt)
+    res = _call_chat_completions(
+        messages=messages,
+        response_schema=response_schema,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        api_key=api_key,
+        service_tier=service_tier,
+        paid_service_tier=paid_service_tier,
+        allow_standard_fallback=allow_standard_fallback,
+        fallback_model=fallback_model,
+    )
+    return res if return_meta else res.data
+
+
+def analyze_audio_group(
+    audio_path: str | Path,
+    audio_format: str,
+    system_prompt: str,
+    user_prompt: str,
+    response_schema: Dict[str, Any],
+    model: str = "gemini-4-hydrogen",
+    reasoning_effort: str = "high",
+    api_key: Optional[str] = None,
+    service_tier: str = "standard",
+    paid_service_tier: str = "flex",
+    allow_standard_fallback: bool = False,
+    fallback_model: str = "",
+) -> GeminiCallResult:
+    """Envía un archivo MP3/WAV agrupado vía `input_audio` (Paso 1 híbrido)."""
+    path = Path(audio_path)
+    if not path.is_file() or path.stat().st_size <= 0:
+        raise GeminiClientError(f"Archivo de audio inválido o vacío: {path}")
+
+    fmt = (audio_format or "mp3").strip().lower()
+    audio_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    user_parts: List[Dict[str, Any]] = [
+        {"type": "text", "text": user_prompt},
+        {"type": "input_audio", "input_audio": {"data": audio_b64, "format": fmt}},
+    ]
+    messages = build_chat_messages(user_parts, system_prompt=system_prompt)
+    return _call_chat_completions(
+        messages=messages,
+        response_schema=response_schema,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        api_key=api_key,
+        service_tier=service_tier,
+        paid_service_tier=paid_service_tier,
+        allow_standard_fallback=allow_standard_fallback,
+        fallback_model=fallback_model,
+    )
+
+
+def analyze_keyframes(
+    frame_paths: List[str | Path],
+    system_prompt: str,
+    user_prompt: str,
+    response_schema: Dict[str, Any],
+    model: str = "gemini-4-hydrogen",
+    reasoning_effort: str = "high",
+    api_key: Optional[str] = None,
+    service_tier: str = "standard",
+    paid_service_tier: str = "flex",
+    allow_standard_fallback: bool = False,
+    fallback_model: str = "",
+) -> GeminiCallResult:
+    """Envía una secuencia de fotogramas JPEG nítidos (Paso 2 visual quirúrgico)."""
+    if not frame_paths:
+        raise GeminiClientError("Se requiere al menos 1 fotograma para análisis visual.")
+    user_parts: List[Dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+    for fp in frame_paths:
+        p = Path(fp)
+        if not p.is_file() or p.stat().st_size <= 0:
+            continue
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        user_parts.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            }
+        )
+    if len(user_parts) <= 1:
+        raise GeminiClientError("Ninguno de los fotogramas proporcionados existe o tiene datos.")
+
+    messages = build_chat_messages(user_parts, system_prompt=system_prompt)
+    return _call_chat_completions(
+        messages=messages,
+        response_schema=response_schema,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        api_key=api_key,
+        service_tier=service_tier,
+        paid_service_tier=paid_service_tier,
+        allow_standard_fallback=allow_standard_fallback,
+        fallback_model=fallback_model,
+    )
+
+
+def build_batch_request_entry(
+    custom_id: str,
+    model: str,
+    messages: List[Dict[str, Any]],
+    response_schema: Optional[Dict[str, Any]] = None,
+    reasoning_effort: str = "high",
+) -> Dict[str, Any]:
+    """Construye una línea compatible con Batch API `/v1/chat/completions`."""
+    body = build_chat_payload(
+        model=model,
+        messages=messages,
+        response_schema=response_schema,
+        reasoning_effort=reasoning_effort,
+        service_tier=None,
+        use_strict_schema=response_schema is not None,
+    )
+    return {
+        "custom_id": custom_id,
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": body,
+    }
+
+
+def write_batch_jsonl(entries: List[Dict[str, Any]], dst_path: str | Path) -> Path:
+    p = Path(dst_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("w", encoding="utf-8") as fh:
+        for item in entries:
+            fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+    return p
+
+
+def submit_batch_jsonl(jsonl_path: str | Path, api_key: Optional[str] = None) -> Dict[str, Any]:
+    """Sube un archivo JSONL a `/v1beta/openai/files` y crea el trabajo en `/v1beta/openai/batches`."""
+    _, paid_key = resolve_api_keys(api_key)
+    key = api_key.strip() if (api_key and api_key.strip()) else (paid_key or get_api_key())
+    p = Path(jsonl_path)
+    if not p.is_file():
+        raise GeminiClientError(f"No existe el archivo JSONL Batch: {p}")
+
+    file_obj = _http_multipart_file(f"{OPENAI_BASE_URL}/files", key, p, purpose="batch")
+    input_file_id = file_obj.get("id")
+    if not input_file_id:
+        raise GeminiClientError(f"Error subiendo archivo Batch: {file_obj}")
+
+    return _http_json(
+        "POST",
+        f"{OPENAI_BASE_URL}/batches",
+        key,
+        payload={
+            "input_file_id": input_file_id,
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+        },
+        timeout=120,
+    )
+
+
+def get_batch_status(batch_id: str, api_key: Optional[str] = None) -> Dict[str, Any]:
+    _, paid_key = resolve_api_keys(api_key)
+    key = api_key.strip() if (api_key and api_key.strip()) else (paid_key or get_api_key())
+    return _http_json("GET", f"{OPENAI_BASE_URL}/batches/{batch_id.strip()}", key, timeout=60)
+
+
+def download_batch_results(output_file_id: str, api_key: Optional[str] = None) -> List[Dict[str, Any]]:
+    _, paid_key = resolve_api_keys(api_key)
+    key = api_key.strip() if (api_key and api_key.strip()) else (paid_key or get_api_key())
+    raw = _http_request_raw(
+        "GET",
+        f"{OPENAI_BASE_URL}/files/{output_file_id.strip()}/content",
+        key,
+        timeout=120,
+    ).decode("utf-8", errors="replace")
+    parsed: List[Dict[str, Any]] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if line:
+            parsed.append(json.loads(line))
     return parsed

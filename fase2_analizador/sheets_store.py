@@ -260,6 +260,8 @@ class SheetsStore:
         if new_rows:
             ops.append({"op": "append", "range": "Catalogo_Detectado!A1", "data": new_rows})
         self.batch_ops(ops)
+        if new_rows:
+            return self.load_catalog()
         return snapshot
 
     def update_daily_summary(self, fecha_video: str) -> None:

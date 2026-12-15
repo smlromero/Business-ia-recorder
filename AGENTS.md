@@ -45,7 +45,7 @@ Este archivo es la memoria viva del proyecto para que cualquier sesión de Antig
 - **11 columnas exactas (UTF-8 con BOM):**
   `fecha,hora_inicio,hora_fin,duracion_min,tamano_mb,calidad,audio,archivo,ruta_completa,subido_drive,analizado_ia`
 
-## 4. Estado actual: Fase 2 (GOOGLE SHEET Y ANALIZADOR PROGRAMADOS — pendiente API Key válida y activar audio en Tapo)
+## 4. Estado actual: Fase 2 (OPTIMIZADA CON `gemini-4-hydrogen`, PENDIENTE `GEMINI_PAID_API_KEY` PARA JORNADA COMPLETA)
 
 ### Recursos creados en Google Drive / Google Sheets
 - **Carpeta Drive `Grabaciones_Negocio`:** `1aPczhh_SsgGGryU2OwWrlxZJQplDapQt`
@@ -57,19 +57,34 @@ Este archivo es la memoria viva del proyecto para que cualquier sesión de Antig
     - `Resumen_Diario`: `fecha`, `cant_ventas`, `total_ventas`, `ventas_efectivo`, `ventas_digital`, `total_egresos`, `neto_caja`, `pendientes_revisar`, `productos_principales` (con fórmulas `COUNTIFS`/`SUMIFS`).
     - `Videos_Procesados`: `archivo`, `fecha_video`, `hora_inicio`, `duracion_min`, `min_activos`, `audio_estado`, `eventos_detectados`, `modelo_ia`, `procesado_en`, `estado`.
 
-### Módulo implementado en el repositorio (`fase2_analizador/`)
+### Arquitectura optimizada (`fase2_analizador/`)
 - **`fase2_config.example.json`** (plantilla en Git) y **`fase2_config.json`** (local en `.gitignore`).
-- **`fase2_analizador/motion_filter.py`:** detecta si el `.mp4` trae audio real (`OK`), silencio digital de cámara (`MUDO_CAMARA`, `max_abs <= 16`) o carece de pista (`SIN_PISTA`); filtra bloques vacíos y recorta sin recodificar únicamente ventanas activas (divide tramos largos con solape).
-- **`fase2_analizador/prompt_builder.py`:** prompt calibrado para tienda minorista en Perú (`S/`, Yape/Plin, venta a granel y balanza), `RESPONSE_SCHEMA` JSON estricto, cálculo/contraste de hora exacta con el reloj en pantalla y deduplicación de solapes.
-- **`fase2_analizador/gemini_client.py`:** cliente REST stdlib (`urllib.request`) con subida resumable por chunks de 8 MiB a Gemini Files API, polling `ACTIVE`, reintentos con backoff y borrado del archivo remoto en `finally`.
-- **`fase2_analizador/drive_sync.py` y `sheets_store.py`:** lectura/actualización incremental de `Control_Negocio_IA` y actualización de `analizado_ia = SI` en `indice_general.csv` e `indice_YYYY-MM-DD.csv` (preservando UTF-8 BOM + CRLF).
-- **`fase2_analizador/analyzer.py`:** CLI completo (`python3 -m fase2_analizador`) con `--dry-run`, `--list-only`, `--file`, `--local-video`, `--limit`, `--model`, `--force`.
+- **Autenticación y respaldo (`fase2_analizador/gemini_client.py`):**
+  - Usa el endpoint OpenAI-compatible (`/v1beta/openai/chat/completions`) con `Authorization: Bearer` (necesario en este entorno para las claves nuevas `AQ.Ab...` almacenadas en `GEMINI_AUTH_KEY` / `GEMINI_API_KEY`).
+  - Soporta **`gemini-4-hydrogen`** (`reasoning_effort: high` por defecto en pruebas; configurable `low|medium|high|xhigh`, **sin** enviar `temperature` en Gemini 4), **`service_tier="flex"`** (-50 %), **`Batch API`** (`/files` + `/batches`, -50 % asíncrono) y fallback automático **`Free -> Paid (Flex)`** usando `GEMINI_PAID_API_KEY`.
+  - Incluye `timeout=120 s` en estándar (`600 s` en Flex), lectura exacta de `retryDelay` ante `HTTP 429` transitorios y **fast-fail en cuota diaria (`RPD`)** para saltar de inmediato a Paid sin dormir.
+- **Filtro ROI y multimedia (`fase2_analizador/motion_filter.py`):**
+  - Recorte ROI en caja `[0.40, 0.02, 0.98, 0.57]` (`motionThresholdRms=11.0`, padding `8 s`, merge `25 s`): cubre cliente, balanza y mostrador excluyendo reloj digital, estantes estáticos y mascotas en el piso.
+  - Detecta audio real (`OK`) vs silencio digital (`MUDO_CAMARA`, `max_abs <= 16`) vs `SIN_PISTA`.
+  - Concatena ventanas activas en MP3 mono 16 kHz 32 kbps con mapa temporal exacto (`extract_concat_audio`, `map_concat_second_to_segment`), comprime clips MP4 720p a `0.5`/`1.0`/`2.0 FPS` (`compress_clip_for_api`) y extrae fotogramas clave (`extract_keyframes`).
+- **Flujo híbrido en 2 pasos + agrupación 2 h (`fase2_analizador/analyzer.py`, `prompt_builder.py`):**
+  - Ordena determinísticamente `Catalogo_Detectado` dentro de `role: "system"` para activar **Implicit Caching** de Gemini 4 (-95 % en prefijos repetidos >= 4,096 tokens).
+  - Agrupa bloques consecutivos con audio en paquetes de hasta **2 horas** (`--group-hours 2`) y tope **30 min activos** (`--max-group-active-min 30`).
+  - **Paso 1:** analiza el MP3 agrupado con `gemini-4-hydrogen` (`~25 tok/s`).
+  - **Paso 2:** confirma visualmente con mini-clips MP4 720p quirúrgicos acotados a `<= 35 s` (`--visual-mode video`, por defecto) o fotogramas (`--visual-mode keyframes`), fusionando mitades silenciosas superpuestas y limitando a máximo `3` verificaciones silenciosas/archivo (`>= 40 s`, `>= 15 hits`, `peak_rms >= 35.0`).
+  - Videos `MUDO_CAMARA` pasan automáticamente por ruta visual directa; videos vacíos se registran como `SIN_MOVIMIENTO` (`costo IA = 0`).
+- **Sincronización (`drive_sync.py` y `sheets_store.py`):** inserta movimientos, actualiza/reutiliza catálogo (recargando `_row` tras crear nuevos ítems), actualiza `Resumen_Diario` y marca `analizado_ia = SI` en `indice_general.csv` e `indice_YYYY-MM-DD.csv` (UTF-8 BOM + CRLF).
 
-### Hallazgos de calibración (bloque `caja_2026-12-15_05-30-05_a_06-00-01.mp4`)
-- **Audio:** `TapoGrabador.exe` grabó correctamente la pista `AAC 16 kHz`, pero la cámara Tapo C210 envió silencio digital constante (`-72.4 dBFS`, `max_abs = 8/32768`, `MUDO_CAMARA`). El usuario debe activar **"Grabar sonido"** y subir el micrófono en la app **Tapo**.
-- **Video 2K y filtro de actividad:** de ~30 min del bloque `05:30–06:00`, solo 3 ventanas tuvieron movimiento (~10–11 min activos), reduciendo en ~65% el volumen enviado a Gemini.
-
-### Siguiente paso inmediato al retomar
-1. Guardar una **`GEMINI_API_KEY` válida** de Google AI Studio (la clave ingresada anteriormente devolvió `400 API_KEY_INVALID` contra `generativelanguage.googleapis.com`).
-2. Ejecutar `python3 -m fase2_analizador --file caja_2026-12-15_05-30-05_a_06-00-01.mp4` y luego `python3 -m fase2_analizador` sobre los bloques pendientes (incluyendo el de `06:00–06:30` y los nuevos que ya tengan audio real tras activar el micrófono en la app Tapo).
+### Hallazgos empíricos verificados
+- **Audio en cámara Tapo C210:** los bloques iniciales (`05:30–06:00`) tenían silencio digital (`MUDO_CAMARA`); tras activar el micrófono en la app Tapo, desde `06:30` en adelante graba audio real nítido (`OK`, `peak=0.0 dBFS`).
+- **Escaneo ROI `[0.40, 0.02, 0.98, 0.57]` sobre bloques reales de `2026-12-15` (`06:30–08:30`):** `06:30` = `11.87 min` (`8` ventanas), `07:00` = `27.57 min` (`13` ventanas), `07:30` = `12.13 min` (`7` ventanas), `08:00` = `10.57 min` (`7` ventanas); el tope de `30 min` permite agrupar `07:30 + 08:00` (`22.70 min`) en una sola llamada de audio.
+- **Comparativa `1.0 FPS` vs `0.5 FPS` (`75 s` de `06:30–07:00` con `gemini-4-hydrogen`, `thinking=high`):**
+  - `1.0 FPS`: `4.69 MB`, `16.1 s`, `10,019` tokens entrada, `17` salida, `1,746` thinking.
+  - `0.5 FPS`: `3.16 MB` (**-33 % peso**), `23.9 s`, `10,101` tokens entrada, `22` salida, `1,585` thinking. *(Gemini 4 tokeniza MP4 por duración de video; bajar FPS reduce ancho de banda sin ahorrar tokens).*
+- **Paso 2 visual (`video` vs `keyframes`):** 5 fotos sueltas JPEG consumen `5,558` tokens en Gemini 4 (`~1,108 tok/imagen` incluso a `384px`/`detail=low`), mientras un mini-clip MP4 720p acotado a `<= 35 s` consume `5,191–5,609` tokens con audio y movimiento completo (`20–25 s` consume menos aún); por ello `visualConfirmMode` quedó en `"video"` por defecto.
+- **Prueba en vivo de `06:30–07:00` (`gemini-4-hydrogen`, `thinking=high`, Free Tier):**
+  - **Paso 1 (MP3 `2.74 MB`):** **`23,344 / 25,407` tokens en caché (91.9 % Implicit Caching)**, detectó `3` candidatos (`Verdura Pimiento Bolsa`, `Granel Producto Bolsa`, `Lacteo Gloria Fresa`).
+  - **Paso 2 quirúrgico (`<= 35 s`):** redujo checks de `7` a `4` y confirmó eventos reales antes de alcanzar el tope diario gratuito (`Control_Negocio_IA` y CSVs de Drive quedaron intactos).
+- **Cuota real verificada en Free Tier (`gemini-4-hydrogen`):** tope estricto de **`20` solicitudes por día (`20 RPD`)** en `generate_content_free_tier_requests`. Para analizar una jornada completa del negocio hace falta configurar `GEMINI_PAID_API_KEY` (respaldo automático a `Paid Flex -50 %` o `Batch API -50 %`).
+- **Pruebas automatizadas (`tests/test_fase2.py`):** `24/24` pruebas unitarias y de integración real en verde (`OK`).
 

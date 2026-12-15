@@ -33,6 +33,35 @@ class ActiveWindow:
     hits: int
 
 
+@dataclass
+class AudioSegmentMap:
+    segment_id: str
+    segment_index: int
+    archivo: str
+    fecha: str
+    hora_inicio_bloque: str
+    video_path: Path
+    orig_start_sec: float
+    orig_end_sec: float
+    concat_start_sec: float = 0.0
+    concat_end_sec: float = 0.0
+    audio_status: str = "OK"
+    window_hits: int = 0
+    peak_rms: float = 0.0
+
+
+def crop_to_roi(img: Image.Image, roi_box: Optional[List[float]]) -> Image.Image:
+    """Recorta una imagen a las coordenadas normalizadas [x1, y1, x2, y2] si se configuró ROI."""
+    if not roi_box or len(roi_box) != 4:
+        return img
+    w, h = img.size
+    x1 = max(0, min(w - 4, int(round(float(roi_box[0]) * w))))
+    y1 = max(0, min(h - 4, int(round(float(roi_box[1]) * h))))
+    x2 = max(x1 + 4, min(w, int(round(float(roi_box[2]) * w))))
+    y2 = max(y1 + 4, min(h, int(round(float(roi_box[3]) * h))))
+    return img.crop((x1, y1, x2, y2))
+
+
 def get_video_duration_sec(video_path: str | Path) -> float:
     with av.open(str(video_path)) as container:
         if container.duration:
@@ -201,13 +230,14 @@ def group_motion_samples(
 
 
 def detect_active_windows(video_path: str | Path, cfg: AnalyzerConfig) -> Tuple[List[ActiveWindow], float]:
-    """Escanea keyframes periódicamente y devuelve las ventanas activas y la duración total en segundos."""
+    """Escanea keyframes periódicamente (aplicando ROI si existe) y devuelve ventanas activas."""
     duration_sec = get_video_duration_sec(video_path)
     if duration_sec <= 0.0:
         return [], 0.0
 
     samples: List[Tuple[float, float]] = []
     step = max(1, int(cfg.motion_sample_step_sec))
+    roi_box = getattr(cfg, "roi_box", None)
 
     with av.open(str(video_path)) as container:
         video_streams = [s for s in container.streams if s.type == "video"]
@@ -228,7 +258,7 @@ def detect_active_windows(video_path: str | Path, cfg: AnalyzerConfig) -> Tuple[
                 if prev_t is not None and t <= prev_t + 0.25:
                     continue
                 gray = frame.reformat(width=160, height=90, format="gray")
-                small = Image.frombytes("L", (160, 90), bytes(gray.planes[0]))
+                small = crop_to_roi(Image.frombytes("L", (160, 90), bytes(gray.planes[0])), roi_box)
                 if prev_small is not None:
                     diff = ImageChops.difference(small, prev_small)
                     rms = float(ImageStat.Stat(diff).rms[0])
@@ -330,13 +360,18 @@ def compress_clip_for_api(
     dst_clip_path: str | Path,
     max_size_mb: float = 9.5,
     target_width: int = 1280,
-    target_fps: int = 2,
+    target_fps: float = 1.0,
     include_audio: bool = True,
+    force_reencode: bool = False,
 ) -> Path:
-    """Compacta clips mayores a `max_size_mb` a 720p @ 2 fps + audio AAC 16 kHz para envío inline."""
+    """Compacta clips a 720p @ `target_fps` (ej. 0.5, 1.0, 2.0) + audio AAC 16 kHz para envío inline."""
     src_p = Path(src_clip_path)
-    if src_p.stat().st_size <= int(max_size_mb * 1024 * 1024):
+    if not force_reencode and src_p.stat().st_size <= int(max_size_mb * 1024 * 1024):
         return src_p
+
+    fps_val = max(0.25, float(target_fps))
+    fps_frac = Fraction(fps_val).limit_denominator(10)
+    tick_tb = Fraction(fps_frac.denominator, fps_frac.numerator)
 
     dst_p = Path(dst_clip_path)
     dst_p.parent.mkdir(parents=True, exist_ok=True)
@@ -357,12 +392,13 @@ def compress_clip_for_api(
         demux_streams = [in_v] + ([in_a] if in_a is not None else [])
 
         with av.open(str(dst_p), mode="w") as out:
-            out_v = out.add_stream("libx264", rate=target_fps)
+            out_v = out.add_stream("libx264", rate=fps_frac)
             out_v.width = out_w
             out_v.height = out_h
             out_v.pix_fmt = "yuv420p"
-            out_v.time_base = Fraction(1, target_fps)
-            out_v.options = {"preset": "veryfast", "crf": "26"}
+            out_v.time_base = tick_tb
+            out_v.codec_context.time_base = tick_tb
+            out_v.options = {"preset": "veryfast", "crf": "28"}
 
             out_a = None
             resampler = None
@@ -374,7 +410,7 @@ def compress_clip_for_api(
                 out_a.time_base = Fraction(1, 16000)
                 resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
 
-            sample_interval = 1.0 / float(target_fps)
+            sample_interval = 1.0 / fps_val
             next_sample_t: Optional[float] = None
             out_v_pts = 0
             in_v_idx = 0
@@ -395,7 +431,7 @@ def compress_clip_for_api(
                         if next_sample_t is None or t >= (next_sample_t - 1e-4):
                             rf = frame.reformat(width=out_w, height=out_h, format="yuv420p")
                             rf.pts = out_v_pts
-                            rf.time_base = out_v.time_base
+                            rf.time_base = tick_tb
                             rf.pict_type = av.video.frame.PictureType.NONE
                             for out_pkt in out_v.encode(rf):
                                 out.mux(out_pkt)
@@ -425,3 +461,208 @@ def compress_clip_for_api(
                     out.mux(out_pkt)
 
     return dst_p
+
+
+def extract_concat_audio(
+    segments: List[AudioSegmentMap],
+    dst_audio_path: str | Path,
+    gap_sec: float = 1.0,
+    audio_format: str = "mp3",
+    bitrate: int = 32000,
+) -> Tuple[Path, List[AudioSegmentMap]]:
+    """Extrae y concatena el audio mono 16 kHz de múltiples segmentos de uno o varios videos."""
+    if not segments:
+        raise ValueError("Se requiere al menos un segmento para concatenar audio.")
+
+    fmt_clean = audio_format.strip().lower()
+    if fmt_clean == "mp3":
+        codec = "libmp3lame"
+        sample_fmt = "fltp"
+        bytes_per_sample = 4
+    elif fmt_clean == "wav":
+        codec = "pcm_s16le"
+        sample_fmt = "s16"
+        bytes_per_sample = 2
+    else:
+        raise ValueError(f"Formato de audio no soportado: {audio_format!r} (usa mp3 o wav)")
+
+    dst_p = Path(dst_audio_path)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+
+    rate = 16000
+    gap_samples_total = max(0, int(round(gap_sec * rate)))
+    audio_samples_pts = 0
+
+    def emit_silence(out_a_stream: Any, out_container: Any, num_samples: int) -> None:
+        nonlocal audio_samples_pts
+        remaining = num_samples
+        while remaining > 0:
+            chunk = min(remaining, 1024)
+            sf = av.AudioFrame(format=sample_fmt, layout="mono", samples=chunk)
+            sf.sample_rate = rate
+            sf.planes[0].update(b"\x00" * (chunk * bytes_per_sample))
+            sf.pts = audio_samples_pts
+            sf.time_base = Fraction(1, rate)
+            audio_samples_pts += chunk
+            for op in out_a_stream.encode(sf):
+                out_container.mux(op)
+            remaining -= chunk
+
+    with av.open(str(dst_p), mode="w") as out:
+        out_a = out.add_stream(codec, rate=rate)
+        out_a.layout = "mono"
+        out_a.format = sample_fmt
+        if codec == "libmp3lame":
+            out_a.bit_rate = bitrate
+        out_a.time_base = Fraction(1, rate)
+
+        for idx, seg in enumerate(segments):
+            seg.concat_start_sec = round(audio_samples_pts / float(rate), 3)
+            resampler = av.AudioResampler(format=sample_fmt, layout="mono", rate=rate)
+
+            with av.open(str(seg.video_path)) as inp:
+                in_a = next((s for s in inp.streams if s.type == "audio"), None)
+                if in_a is not None:
+                    seek_sec = max(0.0, float(seg.orig_start_sec) - 1.0)
+                    inp.seek(int(seek_sec * 1_000_000), any_frame=False, backward=True)
+                    fallback_t = seek_sec
+                    for pkt in inp.demux(in_a):
+                        if pkt.dts is None:
+                            continue
+                        stop_seg = False
+                        for fr in pkt.decode():
+                            if fr.pts is not None and in_a.time_base:
+                                t = float(fr.pts * in_a.time_base)
+                            else:
+                                t = fallback_t
+                            fallback_t = t + (fr.samples / float(in_a.rate or rate))
+                            if t < float(seg.orig_start_sec) - 0.05:
+                                continue
+                            if t > float(seg.orig_end_sec):
+                                stop_seg = True
+                                break
+                            for rf in resampler.resample(fr):
+                                rf.pts = audio_samples_pts
+                                rf.time_base = Fraction(1, rate)
+                                audio_samples_pts += rf.samples
+                                for op in out_a.encode(rf):
+                                    out.mux(op)
+                        if stop_seg:
+                            break
+                    for rf in resampler.resample(None):
+                        rf.pts = audio_samples_pts
+                        rf.time_base = Fraction(1, rate)
+                        audio_samples_pts += rf.samples
+                        for op in out_a.encode(rf):
+                            out.mux(op)
+
+            seg.concat_end_sec = round(audio_samples_pts / float(rate), 3)
+            if seg.concat_end_sec <= seg.concat_start_sec:
+                # Si la pista vino vacía en este tramo, insertar duración equivalente para no romper offsets
+                pad_n = max(1600, int(round(max(0.5, seg.orig_end_sec - seg.orig_start_sec) * rate)))
+                emit_silence(out_a, out, pad_n)
+                seg.concat_end_sec = round(audio_samples_pts / float(rate), 3)
+
+            if idx < len(segments) - 1 and gap_samples_total > 0:
+                emit_silence(out_a, out, gap_samples_total)
+
+        for op in out_a.encode(None):
+            out.mux(op)
+
+    return dst_p, segments
+
+
+def map_concat_second_to_segment(
+    concat_sec: float,
+    segment_maps: List[AudioSegmentMap],
+) -> Optional[AudioSegmentMap]:
+    """Traduce un segundo dentro del audio concatenado al `AudioSegmentMap` correspondiente."""
+    if not segment_maps:
+        return None
+    t = max(0.0, float(concat_sec))
+    for seg in segment_maps:
+        if (seg.concat_start_sec - 0.5) <= t <= (seg.concat_end_sec + 0.5):
+            return seg
+
+    nearest: Optional[AudioSegmentMap] = None
+    best_dist = float("inf")
+    for seg in segment_maps:
+        if t < seg.concat_start_sec:
+            d = seg.concat_start_sec - t
+        elif t > seg.concat_end_sec:
+            d = t - seg.concat_end_sec
+        else:
+            d = 0.0
+        if d < best_dist:
+            best_dist = d
+            nearest = seg
+    return nearest if best_dist <= 3.0 else segment_maps[-1]
+
+
+def concat_second_to_orig_second(concat_sec: float, seg: AudioSegmentMap) -> float:
+    """Convierte un segundo del audio concatenado a segundo real dentro del archivo de video original."""
+    delta = max(0.0, float(concat_sec) - float(seg.concat_start_sec))
+    max_span = max(0.0, float(seg.orig_end_sec) - float(seg.orig_start_sec))
+    return round(float(seg.orig_start_sec) + min(delta, max_span), 2)
+
+
+def extract_keyframes(
+    video_path: str | Path,
+    start_sec: float,
+    end_sec: float,
+    out_dir: str | Path,
+    count: int = 5,
+    max_width: int = 1280,
+    quality: int = 80,
+) -> List[Tuple[float, Path]]:
+    """Extrae `count` fotogramas JPEG nítidos distribuidos en `[start_sec, end_sec]`."""
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+
+    s_t = max(0.0, float(start_sec))
+    e_t = max(s_t + 0.5, float(end_sec))
+    n = max(1, int(count))
+
+    if n == 1:
+        targets = [(s_t + e_t) / 2.0]
+    else:
+        span = max(0.5, (e_t - 0.4) - s_t)
+        targets = [s_t + (span * i / float(n - 1)) for i in range(n)]
+
+    extracted: List[Tuple[float, Path]] = []
+    with av.open(str(video_path)) as container:
+        v_stream = next((s for s in container.streams if s.type == "video"), None)
+        if v_stream is None:
+            return []
+        v_stream.codec_context.thread_type = "AUTO"
+
+        for idx, target_t in enumerate(targets, 1):
+            container.seek(int(max(0.0, target_t) * 1_000_000), any_frame=False, backward=True)
+            chosen_frame = None
+            chosen_t = target_t
+            last_decoded = None
+            last_t = target_t
+            for fr in container.decode(v_stream):
+                ft = float(fr.pts * v_stream.time_base) if fr.pts is not None else target_t
+                last_decoded = fr
+                last_t = ft
+                if ft + 0.35 >= target_t:
+                    chosen_frame = fr
+                    chosen_t = ft
+                    break
+            if chosen_frame is None and last_decoded is not None:
+                chosen_frame = last_decoded
+                chosen_t = last_t
+            if chosen_frame is None:
+                continue
+
+            img = chosen_frame.to_image().convert("RGB")
+            if max_width > 0 and img.width > max_width:
+                new_h = max(2, int(round(img.height * max_width / img.width)))
+                img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+
+            jpg_path = out_p / f"kf_{idx:02d}_{int(round(chosen_t))}s.jpg"
+            img.save(jpg_path, format="JPEG", quality=quality)
+            extracted.append((round(chosen_t, 2), jpg_path))
+
+    return extracted
