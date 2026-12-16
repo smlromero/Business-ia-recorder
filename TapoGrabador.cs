@@ -384,14 +384,14 @@ namespace TapoNegocio
                 string rtspUrl = TapoCommon.BuildRtspUrl(cfg, cfg.recordStream);
                 int segSeconds = Math.Max(60, cfg.segmentMinutes * 60);
                 string enCursoDir = Path.Combine(cfg.storageRoot, "_en_curso");
-                string outPattern = Path.Combine(enCursoDir, "seg_%Y-%m-%d_%H-%M-%S.mp4");
+                string outPattern = Path.Combine(enCursoDir, "seg_%Y-%m-%d_%H-%M-%S.ts");
 
                 string audioArgs = cfg.recordAudio
                     ? "-map 0:a:0? -c:a aac -b:a 64k -ar 16000"
                     : "-an";
 
                 string args = string.Format(
-                    "-hide_banner -nostats -loglevel error -rtsp_transport tcp -timeout 10000000 -use_wallclock_as_timestamps 1 -fflags +genpts -i \"{0}\" -map 0:v:0 -c:v copy {1} -f segment -segment_time {2} -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 \"{3}\"",
+                    "-hide_banner -nostats -loglevel error -rtsp_transport tcp -timeout 10000000 -use_wallclock_as_timestamps 1 -fflags +genpts -i \"{0}\" -map 0:v:0 -c:v copy {1} -f segment -segment_time {2} -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 -segment_format mpegts -flush_packets 1 \"{3}\"",
                     rtspUrl, audioArgs, segSeconds, outPattern);
 
                 ProcessStartInfo psi = new ProcessStartInfo();
@@ -456,12 +456,14 @@ namespace TapoNegocio
             string enCursoDir = Path.Combine(cfg.storageRoot, "_en_curso");
             if (!Directory.Exists(enCursoDir)) return;
 
-            string[] files = Directory.GetFiles(enCursoDir, "seg_*.mp4");
-            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            List<string> fileList = new List<string>();
+            fileList.AddRange(Directory.GetFiles(enCursoDir, "seg_*.ts"));
+            fileList.AddRange(Directory.GetFiles(enCursoDir, "seg_*.mp4"));
+            fileList.Sort(StringComparer.OrdinalIgnoreCase);
 
-            for (int i = 0; i < files.Length; i++)
+            for (int i = 0; i < fileList.Count; i++)
             {
-                string filePath = files[i];
+                string filePath = fileList[i];
                 try
                 {
                     FileInfo fi = new FileInfo(filePath);
@@ -500,8 +502,19 @@ namespace TapoNegocio
                         suffix++;
                     }
 
-                    long bytes = fi.Length;
-                    File.Move(filePath, destPath);
+                    if (string.Equals(Path.GetExtension(filePath), ".ts", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!RemuxTsToMp4(cfg, filePath, destPath))
+                        {
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        File.Move(filePath, destPath);
+                    }
+
+                    long bytes = new FileInfo(destPath).Length;
                     _lastSavedFile = Path.GetFileName(destPath);
 
                     AppendCsvIndexes(cfg, dayFolder, dayStr, startTime, endTime, bytes, destPath);
@@ -511,6 +524,66 @@ namespace TapoNegocio
                 {
                     Log(cfg, "Error finalizando " + Path.GetFileName(filePath) + ": " + ex.Message);
                 }
+            }
+        }
+
+        private static bool RemuxTsToMp4(TapoConfig cfg, string tsPath, string destMp4Path)
+        {
+            string tmpMp4 = destMp4Path + ".tmp.mp4";
+            try
+            {
+                string ffmpegExe = TapoCommon.ResolveFfmpegPath(cfg);
+                string args = string.Format(
+                    "-hide_banner -nostats -loglevel error -err_detect ignore_err -fflags +genpts -i \"{0}\" -map 0:v:0 -c:v copy -map 0:a:0? -c:a copy -movflags +faststart -y \"{1}\"",
+                    tsPath, tmpMp4);
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = ffmpegExe;
+                psi.Arguments = args;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = false;
+                psi.RedirectStandardError = false;
+
+                int exitCode = 1;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null)
+                    {
+                        if (!p.WaitForExit(120000))
+                        {
+                            try { p.Kill(); } catch { }
+                            exitCode = -1;
+                        }
+                        else
+                        {
+                            exitCode = p.ExitCode;
+                        }
+                    }
+                }
+
+                if (exitCode == 0 && File.Exists(tmpMp4) && new FileInfo(tmpMp4).Length > 10240)
+                {
+                    if (File.Exists(destMp4Path)) File.Delete(destMp4Path);
+                    File.Move(tmpMp4, destMp4Path);
+                    File.Delete(tsPath);
+                    return true;
+                }
+
+                if (File.Exists(tmpMp4)) File.Delete(tmpMp4);
+                string backupDir = Path.Combine(cfg.storageRoot, "logs");
+                Directory.CreateDirectory(backupDir);
+                string rescuePath = Path.Combine(backupDir, "recuperar_" + Path.GetFileName(tsPath));
+                if (File.Exists(rescuePath)) File.Delete(rescuePath);
+                File.Move(tsPath, rescuePath);
+                Log(cfg, "Error reempaquetando " + Path.GetFileName(tsPath) + " (codigo " + exitCode + "). Guardado en " + rescuePath);
+                return false;
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(tmpMp4)) File.Delete(tmpMp4); } catch { }
+                Log(cfg, "Excepcion reempaquetando " + Path.GetFileName(tsPath) + ": " + ex.Message);
+                return false;
             }
         }
 
@@ -988,10 +1061,12 @@ namespace TapoNegocio
             try
             {
                 string dir = Path.Combine(cfg.storageRoot, "_en_curso");
-                string[] files = Directory.GetFiles(dir, "seg_*.mp4");
-                if (files.Length == 0) return "";
-                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
-                return Path.GetFileName(files[files.Length - 1]);
+                List<string> files = new List<string>();
+                files.AddRange(Directory.GetFiles(dir, "seg_*.ts"));
+                files.AddRange(Directory.GetFiles(dir, "seg_*.mp4"));
+                if (files.Count == 0) return "";
+                files.Sort(StringComparer.OrdinalIgnoreCase);
+                return Path.GetFileName(files[files.Count - 1]);
             }
             catch
             {
