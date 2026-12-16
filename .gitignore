@@ -1,5 +1,6 @@
 # Secretos y configuraciones locales reales (NUNCA subir a GitHub)
 config.json
+fase2_config.json
 rclone.conf
 client_secret*.json
 .env
@@ -8,6 +9,12 @@ client_secret*.json
 *.pem
 credentials*.json
 token*.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
 
 # Binarios compilados y herramientas externas
 *.exe
