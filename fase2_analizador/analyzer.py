@@ -424,6 +424,34 @@ def _coalesce_visual_targets(
     return kept
 
 
+def compute_surgical_clip_bounds(
+    seg: AudioSegmentMap,
+    orig_ini: float,
+    orig_fin: float,
+    video_duration_sec: float = 0.0,
+    is_silent_roi: bool = False,
+) -> Tuple[float, float]:
+    """Calcula `[v_start, v_end]` para el clip quirúrgico del Paso 2 agregando +20 s al final."""
+    max_end = (
+        min(video_duration_sec, seg.orig_end_sec + 20.0)
+        if video_duration_sec > 0
+        else (seg.orig_end_sec + 20.0)
+    )
+    if is_silent_roi:
+        seg_dur = max(0.0, seg.orig_end_sec - seg.orig_start_sec)
+        v_start = max(0.0, seg.orig_start_sec + min(10.0, max(0.0, (seg_dur - 35.0) / 2.0)))
+        v_end = min(max_end, v_start + 55.0)
+    else:
+        v_start = max(0.0, max(seg.orig_start_sec, orig_ini - 4.0))
+        v_end = min(max_end, max(orig_ini + 36.0, orig_fin + 26.0))
+        if (v_end - v_start) > 55.0:
+            v_end = min(max_end, v_start + 55.0)
+    if v_end <= v_start:
+        fallback_cap = video_duration_sec if video_duration_sec > 0 else (v_start + 20.0)
+        v_end = min(fallback_cap, v_start + 20.0)
+    return round(v_start, 2), round(v_end, 2)
+
+
 def _process_hybrid_group(
     group: List[PreparedVideo],
     group_idx: int,
@@ -546,10 +574,13 @@ def _process_hybrid_group(
             confirmed["_source"] = "audio"
             events_by_file[seg.archivo].append(confirmed)
         else:
-            v_start = max(seg.orig_start_sec, orig_ini - 4.0)
-            v_end = min(seg.orig_end_sec, max(orig_ini + 16.0, orig_fin + 6.0))
-            if (v_end - v_start) > 35.0:
-                v_end = min(seg.orig_end_sec, orig_ini + 31.0)
+            v_start, v_end = compute_surgical_clip_bounds(
+                seg,
+                orig_ini,
+                orig_fin,
+                video_duration_sec=pv_by_file[seg.archivo].duration_sec,
+                is_silent_roi=False,
+            )
             visual_targets.append((seg, v_start, v_end, ev))
 
     # Revisar también ventanas ROI sostenidas donde Paso 1 de audio no detectó eventos (ventas silenciosas)
@@ -561,8 +592,13 @@ def _process_hybrid_group(
             and seg.window_hits >= 15
             and seg.peak_rms >= 35.0
         ):
-            v_start = seg.orig_start_sec + min(10.0, max(0.0, (seg_dur - 35.0) / 2.0))
-            v_end = min(seg.orig_end_sec, v_start + 35.0)
+            v_start, v_end = compute_surgical_clip_bounds(
+                seg,
+                seg.orig_start_sec,
+                seg.orig_end_sec,
+                video_duration_sec=pv_by_file[seg.archivo].duration_sec,
+                is_silent_roi=True,
+            )
             visual_targets.append((seg, v_start, v_end, None))
 
     visual_targets = _coalesce_visual_targets(visual_targets)
@@ -682,7 +718,7 @@ def _process_hybrid_group(
     total_movements_group = 0
 
     for pv in group:
-        clean_ev = deduplicate_overlap_events(events_by_file.get(pv.row.archivo, []))
+        clean_ev = deduplicate_overlap_events(events_by_file.get(pv.row.archivo, []), window_sec=25.0)
         movement_rows = _build_movement_rows(pv.row.archivo, pv.row.fecha, pv.row.hora_inicio, clean_ev)
         sheets.append_movements(movement_rows)
         catalog = sheets.upsert_catalog(catalog, clean_ev, pv.row.fecha)
@@ -945,8 +981,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(status_obj, ensure_ascii=False, indent=2))
         return 0
 
-    if args.local_video and not args.target_file:
-        print("Error: --local-video requiere indicar --file <nombre_archivo.mp4>.")
+    if args.local_video and not Path(args.local_video).is_dir() and not args.target_file:
+        print("Error: --local-video como archivo requiere indicar --file <nombre_archivo.mp4>.")
         return 2
 
     if not args.dry_run and not args.list_only:
@@ -998,7 +1034,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         prepared: List[PreparedVideo] = []
         for r in targets:
             print(f"\nPreparando {r.archivo}...")
-            use_local = local_p if (local_p and r.archivo.lower() == first_target_name) else None
+            use_local: Optional[Path] = None
+            if local_p is not None:
+                if local_p.is_dir():
+                    cand_local = local_p / r.archivo
+                    if cand_local.is_file():
+                        use_local = cand_local
+                elif r.archivo.lower() == first_target_name:
+                    use_local = local_p
             prepared.append(
                 _prepare_video(
                     row=r,

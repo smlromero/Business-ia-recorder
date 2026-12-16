@@ -56,7 +56,7 @@ python3 -m fase2_analizador --batch-status <batch_id>
    - Bloques sin movimiento -> `SIN_MOVIMIENTO` (`costo IA = 0`).
    - Bloques sin audio usable (`MUDO_CAMARA`) -> ruta visual directa (`video`).
 3. Agrupa los bloques con audio en paquetes de hasta **2 horas** (tope `30 min` de audio activo por llamada), concatena sus ventanas en **un solo MP3 mono 16 kHz** (`~25 tok/s`) con mapa exacto de segmentos y ejecuta el **Paso 1** en `gemini-4-hydrogen`.
-4. Ejecuta el **Paso 2 (verificación visual quirúrgica, clips `<= 35 s`)** únicamente en:
+4. Ejecuta el **Paso 2 (verificación visual quirúrgica, clips `<= 55 s` con `+20 s` extra al final para captar pagos en caja)** únicamente en:
    - Candidatos de audio que requieren confirmar producto, monto, método de pago o descartar charla/llamada telefónica.
    - Ventanas ROI sostenidas sin diálogo (`>= 40 s`, `>= 15` hits y `peak_rms >= 35.0`), fusionando mitades superpuestas y limitando a las `3` de mayor actividad por archivo.
 5. Mapea cada evento verificado a su `archivo_origen`, `hora_exacta` y `minuto_video` reales, deduplica solapes, inserta en `Movimientos_Caja`, actualiza `Catalogo_Detectado`, `Resumen_Diario` y `Videos_Procesados`, y marca `analizado_ia = SI` en `indice_general.csv` e `indice_YYYY-MM-DD.csv` en Drive.

@@ -71,22 +71,32 @@ Este archivo es la memoria viva del proyecto para que cualquier sesión de Antig
   - Ordena determinísticamente `Catalogo_Detectado` dentro de `role: "system"` para activar **Implicit Caching** de Gemini 4 (-95 % en prefijos repetidos >= 4,096 tokens).
   - Agrupa bloques consecutivos con audio en paquetes de hasta **2 horas** (`--group-hours 2`) y tope **30 min activos** (`--max-group-active-min 30`).
   - **Paso 1:** analiza el MP3 agrupado con `gemini-4-hydrogen` (`~25 tok/s`).
-  - **Paso 2:** confirma visualmente con mini-clips MP4 720p quirúrgicos acotados a `<= 35 s` (`--visual-mode video`, por defecto) o fotogramas (`--visual-mode keyframes`), fusionando mitades silenciosas superpuestas y limitando a máximo `3` verificaciones silenciosas/archivo (`>= 40 s`, `>= 15 hits`, `peak_rms >= 35.0`).
+  - **Paso 2:** confirma visualmente con mini-clips MP4 720p quirúrgicos acotados a `<= 55 s` (`compute_surgical_clip_bounds`, extendidos `+20 s` al final y deduplicación `window_sec=25 s`, `--visual-mode video` por defecto) o fotogramas (`--visual-mode keyframes`), fusionando mitades silenciosas superpuestas y limitando a máximo `3` verificaciones silenciosas/archivo (`>= 40 s`, `>= 15 hits`, `peak_rms >= 35.0`).
   - Videos `MUDO_CAMARA` pasan automáticamente por ruta visual directa; videos vacíos se registran como `SIN_MOVIMIENTO` (`costo IA = 0`).
 - **Sincronización (`drive_sync.py` y `sheets_store.py`):** inserta movimientos, actualiza/reutiliza catálogo (recargando `_row` tras crear nuevos ítems), actualiza `Resumen_Diario` y marca `analizado_ia = SI` en `indice_general.csv` e `indice_YYYY-MM-DD.csv` (UTF-8 BOM + CRLF).
 
 ### Hallazgos empíricos verificados
 - **Audio en cámara Tapo C210:** los bloques iniciales (`05:30–06:00`) tenían silencio digital (`MUDO_CAMARA`); tras activar el micrófono en la app Tapo, desde `06:30` en adelante graba audio real nítido (`OK`, `peak=0.0 dBFS`).
-- **Escaneo ROI `[0.40, 0.02, 0.98, 0.57]` sobre bloques reales de `2026-12-15` (`06:30–08:30`):** `06:30` = `11.87 min` (`8` ventanas), `07:00` = `27.57 min` (`13` ventanas), `07:30` = `12.13 min` (`7` ventanas), `08:00` = `10.57 min` (`7` ventanas); el tope de `30 min` permite agrupar `07:30 + 08:00` (`22.70 min`) en una sola llamada de audio.
+- **Escaneo ROI `[0.40, 0.02, 0.98, 0.57]` sobre bloques reales de `2026-12-15`:**
+  - `06:30–08:30`: `06:30` = `11.87 min` (`8` ventanas), `07:00` = `27.57 min` (`13` ventanas), `07:30` = `12.13 min` (`7` ventanas), `08:00` = `10.57 min` (`7` ventanas); el tope de `30 min` permite agrupar `07:30 + 08:00` (`22.70 min`) en una sola llamada de audio.
+  - `08:30–10:30`: `08:30` = `6.00 min` (`5` ventanas), `09:00` = `21.10 min` (`14` ventanas), `09:30` = `22.23 min` (`11` ventanas), `10:00` = `27.53 min` (`13` ventanas); agrupa `08:30 + 09:00` (`27.10 min <= 30.0 min`).
 - **Comparativa `1.0 FPS` vs `0.5 FPS` (`75 s` de `06:30–07:00` con `gemini-4-hydrogen`, `thinking=high`):**
   - `1.0 FPS`: `4.69 MB`, `16.1 s`, `10,019` tokens entrada, `17` salida, `1,746` thinking.
   - `0.5 FPS`: `3.16 MB` (**-33 % peso**), `23.9 s`, `10,101` tokens entrada, `22` salida, `1,585` thinking. *(Gemini 4 tokeniza MP4 por duración de video; bajar FPS reduce ancho de banda sin ahorrar tokens).*
-- **Paso 2 visual (`video` vs `keyframes`):** 5 fotos sueltas JPEG consumen `5,558` tokens en Gemini 4 (`~1,108 tok/imagen` incluso a `384px`/`detail=low`), mientras un mini-clip MP4 720p acotado a `<= 35 s` consume `5,191–5,609` tokens con audio y movimiento completo (`20–25 s` consume menos aún); por ello `visualConfirmMode` quedó en `"video"` por defecto.
+- **Paso 2 visual (`video` vs `keyframes`):** 5 fotos sueltas JPEG consumen `5,558` tokens en Gemini 4 (`~1,108 tok/imagen` incluso a `384px`/`detail=low`), mientras un mini-clip MP4 720p consume `~5,191–5,609` tokens (`<= 35 s`) o `~6,838–8,304` tokens (`<= 55 s`) con audio y movimiento completo; por ello `visualConfirmMode` quedó en `"video"` por defecto.
 - **Cuota y caché observados en Free Tier (`gemini-4-hydrogen`):** en ensayos iniciales de `06:30–07:00` se registró **`23,344 / 25,407` tokens en caché (91.9 % Implicit Caching)** en Paso 1 y el tope diario gratuito de **`20` solicitudes/día (`20 RPD`)** en `generate_content_free_tier_requests`, por lo que `GEMINI_PAID_API_KEY` quedó lista para respaldo automático a `Paid Flex -50 %` o `Batch API -50 %`.
-- **Corrida completa en vivo de `06:30–08:30` (`2026-12-15`, `gemini-4-hydrogen`, `thinking=high`):**
-  - **`06:30–07:00` (`1` bloque):** `1 + 4` llamadas (`47,568` entrada, `1,107` salida, `11,466` thinking), **`3` movimientos**.
-  - **`07:30–08:30` (`2` bloques agrupados, MP3 `5.25 MB`, `22.70 min` activos):** `1 + 11` llamadas (`105,324` entrada, `3,387` salida, `26,328` thinking), **`9` movimientos** (`5` + `4`).
-  - **`07:00–07:30` (`1` bloque de alta actividad `27.57 min`, MP3 `6.36 MB`):** `1 + 9` llamadas (`106,476` entrada, `2,177` salida, `21,183` thinking), **`4` movimientos** (incluyendo `INGRESO_MERCADERIA` detectado en verificación silenciosa ROI `S6`).
-  - **Resultado consolidado en `Control_Negocio_IA` (de `38` videos en Drive):** **`16` movimientos** (`10` ventas por `S/ 17.60`, `1` ingreso de mercadería, `5` por revisar), **`15` productos únicos** en `Catalogo_Detectado` (`PROD-0001`–`PROD-0015`, con reutilización automática entre bloques), `Resumen_Diario` sin errores de fórmula, **`4` filas `PROCESADO`** en `Videos_Procesados` y `analizado_ia = SI` verificado en `indice_general.csv` e `indice_2026-12-15.csv` (UTF-8 BOM + CRLF). Todas las llamadas de esta ventana corrieron en `[FREE/standard]` tras reinicio de cuota sin gastar saldo de `GEMINI_PAID_API_KEY`, quedando el respaldo `Paid Flex (-50 %)` operativo (`HTTP 200`) para los `34` bloques restantes.
-- **Pruebas automatizadas (`tests/test_fase2.py`):** `24/24` pruebas unitarias y de integración real en verde (`OK`).
+- **Corrida en vivo Tramo 1 `06:30–08:30` (`2026-12-15`, clips `<= 35 s`, `gemini-4-hydrogen`, `thinking=high`):**
+  - `06:30–07:00` (`1` bloque): `1 + 4` llamadas (`47,568` in, `1,107` out, `11,466` thinking), **`3` movimientos**.
+  - `07:30–08:30` (`2` bloques agrupados, MP3 `5.25 MB`, `22.70 min`): `1 + 11` llamadas (`105,324` in, `3,387` out, `26,328` thinking), **`9` movimientos** (`5` + `4`).
+  - `07:00–07:30` (`1` bloque `27.57 min`, MP3 `6.36 MB`): `1 + 9` llamadas (`106,476` in, `2,177` out, `21,183` thinking), **`4` movimientos** (incluyendo `INGRESO_MERCADERIA` en ROI silencioso `S6`).
+- **Corrida en vivo Tramo 2 `08:30–10:30` (`2026-12-15`, clips `<= 55 s` con `+20 s` al final, `thinking=high`):**
+  - `08:30–09:30` (`2` bloques agrupados, MP3 `6.27 MB`, `27.10 min` activos): `1 + 12` llamadas (`147,762` in, `3,523` out, `26,026` thinking), **`10` movimientos** (`2` + `8`).
+  - `09:30–10:00` (`1` bloque, MP3 `5.13 MB`, `22.23 min`): `1 + 7` llamadas (`101,461` in, `1,590` out, `14,882` thinking), **`5` movimientos** (incluyendo venta silenciosa ROI `S2`).
+  - `10:00–10:30` (`1` bloque, MP3 `6.35 MB`, `27.53 min`): `1 + 12` llamadas (`147,939` in con **`54,659 / 56,710` = `96.4 %` caché** en Paso 1, `4,040` out, `28,384` thinking), **`8` movimientos**.
+- **Comparativa `<= 35 s` (`06:30–08:30`) vs `<= 55 s` (`08:30–10:30`, `+20 s` al final):**
+  - **`REVISAR`:** bajó de **`31.2 %` (`5/16`)** a **`13.0 %` (`3/23`)** (-18.2 puntos).
+  - **`VENTA` con monto detectado:** subió de **`60.0 %` (`6/10`)** a **`73.7 %` (`14/19`)**.
+  - **`VENTA` con pago visible (`EFECTIVO`/`DIGITAL`):** subió de **`40.0 %` (`4/10`: `4` ef, `0` dig)** a **`68.4 %` (`13/19`: `9` ef, `4` dig Yape/QR)**.
+  - **Estado acumulado en `Control_Negocio_IA` (de `38` videos en Drive):** **`39` movimientos** (`29` ventas por `S/ 80.50`: `S/ 24.30` efectivo + `S/ 18.90` digital), **`33` productos únicos** en `Catalogo_Detectado` (reutilizando `Snack Canchita Picante Bolsa`, `Panadería Pan de Trigo Bolsa`, etc., y con `PROD-0003` en estado `OFICIAL`), `Resumen_Diario` sin errores de fórmula, **`8` filas `PROCESADO`** en `Videos_Procesados` y `8/8` bloques marcados `analizado_ia = SI` en `indice_general.csv` e `indice_2026-12-15.csv` (`30` bloques pendientes).
+- **Pruebas automatizadas (`tests/test_fase2.py`):** `25/25` pruebas unitarias y de integración real en verde (`OK`).
 

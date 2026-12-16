@@ -13,7 +13,12 @@ from unittest.mock import patch
 import av
 from PIL import Image
 
-from fase2_analizador.analyzer import PreparedVideo, _coalesce_visual_targets, group_prepared_videos
+from fase2_analizador.analyzer import (
+    PreparedVideo,
+    _coalesce_visual_targets,
+    compute_surgical_clip_bounds,
+    group_prepared_videos,
+)
 from fase2_analizador.config import AnalyzerConfig, load_config
 from fase2_analizador.drive_sync import EXPECTED_COLUMNS, IndexVideoRow, parse_index_csv, update_csv_analizado_ia
 from fase2_analizador.gemini_client import (
@@ -460,6 +465,29 @@ class TestMotionRoiAndGrouping(unittest.TestCase):
         coalesced = _coalesce_visual_targets(targets)
         self.assertEqual(len(coalesced), 3)
         self.assertEqual([c[0].segment_id for c in coalesced], ["S1", "S1", "S6"])
+
+    def test_compute_surgical_clip_bounds_adds_20s_tail(self) -> None:
+        seg = AudioSegmentMap("S1", 1, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 10.0, 120.0)
+        # (a) Candidato normal: [46, 86] (+20s extra al final respecto a +16s/+6s)
+        s_a, e_a = compute_surgical_clip_bounds(seg, 50.0, 55.0, video_duration_sec=1800.0, is_silent_roi=False)
+        self.assertEqual((s_a, e_a), (46.0, 86.0))
+
+        # (b) Evento al borde final de `seg`: extiende hasta +20s sin superar duración del video
+        seg_edge = AudioSegmentMap("S2", 2, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 10.0, 90.0)
+        s_b, e_b = compute_surgical_clip_bounds(seg_edge, 80.0, 85.0, video_duration_sec=1800.0, is_silent_roi=False)
+        self.assertEqual((s_b, e_b), (76.0, 110.0))
+        _, e_b_cap = compute_surgical_clip_bounds(seg_edge, 80.0, 85.0, video_duration_sec=98.0, is_silent_roi=False)
+        self.assertEqual(e_b_cap, 98.0)
+
+        # (c) Tope máximo de clip quirúrgico: 55.0 s
+        seg_long = AudioSegmentMap("S3", 3, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 0.0, 150.0)
+        s_c, e_c = compute_surgical_clip_bounds(seg_long, 20.0, 90.0, video_duration_sec=1800.0, is_silent_roi=False)
+        self.assertEqual((s_c, e_c), (16.0, 71.0))
+
+        # (d) Ventana silenciosa ROI: 55.0 s de duración
+        seg_sil = AudioSegmentMap("S4", 4, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 100.0, 200.0)
+        s_d, e_d = compute_surgical_clip_bounds(seg_sil, 100.0, 200.0, video_duration_sec=1800.0, is_silent_roi=True)
+        self.assertEqual((s_d, e_d), (110.0, 165.0))
 
 
 @unittest.skipUnless(SAMPLE_30M_VIDEO.is_file(), "Video de calibración local no presente")
