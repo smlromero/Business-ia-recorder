@@ -45,7 +45,7 @@ Este archivo es la memoria viva del proyecto para que cualquier sesión de Antig
 - **11 columnas exactas (UTF-8 con BOM):**
   `fecha,hora_inicio,hora_fin,duracion_min,tamano_mb,calidad,audio,archivo,ruta_completa,subido_drive,analizado_ia`
 
-## 4. Estado actual: Fase 2 (OPTIMIZADA CON `gemini-4-hydrogen`, PENDIENTE `GEMINI_PAID_API_KEY` PARA JORNADA COMPLETA)
+## 4. Estado actual: Fase 2 (OPTIMIZADA CON `gemini-4-hydrogen` Y RESPALDO PAID FLEX ACTIVO)
 
 ### Recursos creados en Google Drive / Google Sheets
 - **Carpeta Drive `Grabaciones_Negocio`:** `1aPczhh_SsgGGryU2OwWrlxZJQplDapQt`
@@ -60,8 +60,8 @@ Este archivo es la memoria viva del proyecto para que cualquier sesión de Antig
 ### Arquitectura optimizada (`fase2_analizador/`)
 - **`fase2_config.example.json`** (plantilla en Git) y **`fase2_config.json`** (local en `.gitignore`).
 - **Autenticación y respaldo (`fase2_analizador/gemini_client.py`):**
-  - Usa el endpoint OpenAI-compatible (`/v1beta/openai/chat/completions`) con `Authorization: Bearer` (necesario en este entorno para las claves nuevas `AQ.Ab...` almacenadas en `GEMINI_AUTH_KEY` / `GEMINI_API_KEY`).
-  - Soporta **`gemini-4-hydrogen`** (`reasoning_effort: high` por defecto en pruebas; configurable `low|medium|high|xhigh`, **sin** enviar `temperature` en Gemini 4), **`service_tier="flex"`** (-50 %), **`Batch API`** (`/files` + `/batches`, -50 % asíncrono) y fallback automático **`Free -> Paid (Flex)`** usando `GEMINI_PAID_API_KEY`.
+  - Usa el endpoint OpenAI-compatible (`/v1beta/openai/chat/completions`) con `Authorization: Bearer` (necesario en este entorno para las claves nuevas `AQ.Ab...` almacenadas en `GEMINI_AUTH_KEY` / `GEMINI_API_KEY` y `GEMINI_PAID_API_KEY`).
+  - Soporta **`gemini-4-hydrogen`** (`reasoning_effort: high` por defecto en pruebas; configurable `low|medium|high|xhigh`, **sin** enviar `temperature` en Gemini 4), **`service_tier="flex"`** (-50 %), **`Batch API`** (`/files` + `/batches`, -50 % asíncrono) y fallback automático **`Free -> Paid (Flex)`** usando `GEMINI_PAID_API_KEY` (vinculada a proyecto `tienda-ai-proyecto-paid`, Nivel 1 prepago con $10 USD/mes de Google AI Pro aplicados primero antes del depósito prepago de $5 USD).
   - Incluye `timeout=120 s` en estándar (`600 s` en Flex), lectura exacta de `retryDelay` ante `HTTP 429` transitorios y **fast-fail en cuota diaria (`RPD`)** para saltar de inmediato a Paid sin dormir.
 - **Filtro ROI y multimedia (`fase2_analizador/motion_filter.py`):**
   - Recorte ROI en caja `[0.40, 0.02, 0.98, 0.57]` (`motionThresholdRms=11.0`, padding `8 s`, merge `25 s`): cubre cliente, balanza y mostrador excluyendo reloj digital, estantes estáticos y mascotas en el piso.
@@ -82,9 +82,11 @@ Este archivo es la memoria viva del proyecto para que cualquier sesión de Antig
   - `1.0 FPS`: `4.69 MB`, `16.1 s`, `10,019` tokens entrada, `17` salida, `1,746` thinking.
   - `0.5 FPS`: `3.16 MB` (**-33 % peso**), `23.9 s`, `10,101` tokens entrada, `22` salida, `1,585` thinking. *(Gemini 4 tokeniza MP4 por duración de video; bajar FPS reduce ancho de banda sin ahorrar tokens).*
 - **Paso 2 visual (`video` vs `keyframes`):** 5 fotos sueltas JPEG consumen `5,558` tokens en Gemini 4 (`~1,108 tok/imagen` incluso a `384px`/`detail=low`), mientras un mini-clip MP4 720p acotado a `<= 35 s` consume `5,191–5,609` tokens con audio y movimiento completo (`20–25 s` consume menos aún); por ello `visualConfirmMode` quedó en `"video"` por defecto.
-- **Prueba en vivo de `06:30–07:00` (`gemini-4-hydrogen`, `thinking=high`, Free Tier):**
-  - **Paso 1 (MP3 `2.74 MB`):** **`23,344 / 25,407` tokens en caché (91.9 % Implicit Caching)**, detectó `3` candidatos (`Verdura Pimiento Bolsa`, `Granel Producto Bolsa`, `Lacteo Gloria Fresa`).
-  - **Paso 2 quirúrgico (`<= 35 s`):** redujo checks de `7` a `4` y confirmó eventos reales antes de alcanzar el tope diario gratuito (`Control_Negocio_IA` y CSVs de Drive quedaron intactos).
-- **Cuota real verificada en Free Tier (`gemini-4-hydrogen`):** tope estricto de **`20` solicitudes por día (`20 RPD`)** en `generate_content_free_tier_requests`. Para analizar una jornada completa del negocio hace falta configurar `GEMINI_PAID_API_KEY` (respaldo automático a `Paid Flex -50 %` o `Batch API -50 %`).
+- **Cuota y caché observados en Free Tier (`gemini-4-hydrogen`):** en ensayos iniciales de `06:30–07:00` se registró **`23,344 / 25,407` tokens en caché (91.9 % Implicit Caching)** en Paso 1 y el tope diario gratuito de **`20` solicitudes/día (`20 RPD`)** en `generate_content_free_tier_requests`, por lo que `GEMINI_PAID_API_KEY` quedó lista para respaldo automático a `Paid Flex -50 %` o `Batch API -50 %`.
+- **Corrida completa en vivo de `06:30–08:30` (`2026-12-15`, `gemini-4-hydrogen`, `thinking=high`):**
+  - **`06:30–07:00` (`1` bloque):** `1 + 4` llamadas (`47,568` entrada, `1,107` salida, `11,466` thinking), **`3` movimientos**.
+  - **`07:30–08:30` (`2` bloques agrupados, MP3 `5.25 MB`, `22.70 min` activos):** `1 + 11` llamadas (`105,324` entrada, `3,387` salida, `26,328` thinking), **`9` movimientos** (`5` + `4`).
+  - **`07:00–07:30` (`1` bloque de alta actividad `27.57 min`, MP3 `6.36 MB`):** `1 + 9` llamadas (`106,476` entrada, `2,177` salida, `21,183` thinking), **`4` movimientos** (incluyendo `INGRESO_MERCADERIA` detectado en verificación silenciosa ROI `S6`).
+  - **Resultado consolidado en `Control_Negocio_IA` (de `38` videos en Drive):** **`16` movimientos** (`10` ventas por `S/ 17.60`, `1` ingreso de mercadería, `5` por revisar), **`15` productos únicos** en `Catalogo_Detectado` (`PROD-0001`–`PROD-0015`, con reutilización automática entre bloques), `Resumen_Diario` sin errores de fórmula, **`4` filas `PROCESADO`** en `Videos_Procesados` y `analizado_ia = SI` verificado en `indice_general.csv` e `indice_2026-12-15.csv` (UTF-8 BOM + CRLF). Todas las llamadas de esta ventana corrieron en `[FREE/standard]` tras reinicio de cuota sin gastar saldo de `GEMINI_PAID_API_KEY`, quedando el respaldo `Paid Flex (-50 %)` operativo (`HTTP 200`) para los `34` bloques restantes.
 - **Pruebas automatizadas (`tests/test_fase2.py`):** `24/24` pruebas unitarias y de integración real en verde (`OK`).
 
