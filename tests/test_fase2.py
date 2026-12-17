@@ -18,6 +18,7 @@ from fase2_analizador.analyzer import (
     _coalesce_visual_targets,
     compute_surgical_clip_bounds,
     group_prepared_videos,
+    partition_visual_targets,
 )
 from fase2_analizador.config import AnalyzerConfig, load_config
 from fase2_analizador.drive_sync import EXPECTED_COLUMNS, IndexVideoRow, parse_index_csv, update_csv_analizado_ia
@@ -30,12 +31,16 @@ from fase2_analizador.gemini_client import (
     build_chat_messages,
     build_chat_payload,
     get_api_key,
+    get_free_circuit_breaker,
+    reset_free_circuit_breaker,
     write_batch_jsonl,
 )
 from fase2_analizador.motion_filter import (
     ActiveWindow,
     AudioReport,
     AudioSegmentMap,
+    VisualBatchSegmentMap,
+    build_concat_visual_batch,
     compress_clip_for_api,
     concat_second_to_orig_second,
     crop_to_roi,
@@ -46,10 +51,14 @@ from fase2_analizador.motion_filter import (
     group_motion_samples,
     inspect_audio,
     map_concat_second_to_segment,
+    map_visual_batch_event_to_segment,
+    visual_batch_second_to_orig_second,
 )
 from fase2_analizador.prompt_builder import (
     AUDIO_STEP1_RESPONSE_SCHEMA,
+    VISUAL_BATCH_RESPONSE_SCHEMA,
     build_static_system_prompt,
+    build_visual_batch_user_prompt,
     compute_exact_time,
     deduplicate_overlap_events,
     format_video_minute_range,
@@ -69,11 +78,12 @@ SAMPLE_0630_VIDEO = Path(
 
 
 class TestPromptAndTimeHelpers(unittest.TestCase):
-    def test_get_api_key_prefers_auth_key_over_api_key(self) -> None:
-        with patch.dict(os.environ, {"GEMINI_AUTH_KEY": "auth_val", "GEMINI_API_KEY": "old_val"}, clear=True):
+    def test_get_api_key_uses_free_key_var(self) -> None:
+        with patch.dict(os.environ, {"GEMINI_FREE_API_KEY": "auth_val"}, clear=True):
             self.assertEqual(get_api_key(), "auth_val")
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "fallback_val"}, clear=True):
-            self.assertEqual(get_api_key(), "fallback_val")
+        with patch.dict(os.environ, {"GEMINI_AUTH_KEY": "legacy"}, clear=True):
+            with self.assertRaises(Exception):
+                get_api_key()
 
     def test_compute_exact_time_uses_camera_clock_when_close(self) -> None:
         # 05:30:05 + 185s = 05:33:10; reloj cámara marca 05:33:12 (diff 2s <= 90s)
@@ -142,6 +152,12 @@ class TestPromptAndTimeHelpers(unittest.TestCase):
 
 
 class TestGemini4ConfigAndFallback(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_free_circuit_breaker()
+
+    def tearDown(self) -> None:
+        reset_free_circuit_breaker()
+
     def test_gemini4_payload_omits_temperature_and_sets_flex(self) -> None:
         msgs = build_chat_messages([{"type": "text", "text": "hola"}], system_prompt="sys")
         payload_g4 = build_chat_payload(
@@ -177,7 +193,7 @@ class TestGemini4ConfigAndFallback(unittest.TestCase):
 
             with patch.dict(
                 os.environ,
-                {"GEMINI_AUTH_KEY": "free_k", "GEMINI_PAID_API_KEY": "paid_k"},
+                {"GEMINI_FREE_API_KEY": "free_k", "GEMINI_PAID_KEY_V2": "paid_k"},
                 clear=True,
             ), patch("fase2_analizador.gemini_client._http_json", side_effect=fake_http):
                 res = analyze_audio_group(
@@ -226,6 +242,9 @@ class TestGemini4ConfigAndFallback(unittest.TestCase):
                         "thinkingLevel": "high",
                         "groupHours": 2.0,
                         "videoFps": 0.5,
+                        "freeCooldownSec": 180,
+                        "freeRpmMaxRetries": 3,
+                        "visualBatchSize": 4,
                     }
                 ),
                 encoding="utf-8",
@@ -234,6 +253,9 @@ class TestGemini4ConfigAndFallback(unittest.TestCase):
             self.assertEqual(cfg.roi_box, [0.4, 0.02, 0.98, 0.57])
             self.assertEqual(cfg.reasoning_effort, "high")
             self.assertAlmostEqual(cfg.video_fps, 0.5)
+            self.assertAlmostEqual(cfg.free_cooldown_sec, 180.0)
+            self.assertEqual(cfg.free_rpm_max_retries, 3)
+            self.assertEqual(cfg.visual_batch_size, 4)
 
     def test_parse_retry_delay_sec(self) -> None:
         self.assertAlmostEqual(_parse_retry_delay_sec('{"retryDelay": "42s"}'), 42.0)
@@ -259,7 +281,7 @@ class TestGemini4ConfigAndFallback(unittest.TestCase):
                 calls += 1
                 raise GeminiClientError("Error HTTP 429", status_code=429, body=daily_body)
 
-            with patch.dict(os.environ, {"GEMINI_AUTH_KEY": "free_k"}, clear=True), patch(
+            with patch.dict(os.environ, {"GEMINI_FREE_API_KEY": "free_k"}, clear=True), patch(
                 "fase2_analizador.gemini_client._http_json", side_effect=fake_http
             ), patch("fase2_analizador.gemini_client.time.sleep") as mock_sleep:
                 with self.assertRaises(GeminiClientError):
@@ -273,6 +295,190 @@ class TestGemini4ConfigAndFallback(unittest.TestCase):
                     )
             self.assertEqual(calls, 1)
             mock_sleep.assert_not_called()
+
+    def test_circuit_breaker_rpd_remembers_in_ram_and_skips_free(self) -> None:
+        daily_body = (
+            '{"error": {"code": 429, "message": "GenerateRequestsPerDay limit exceeded. Please retry in 8h.", '
+            '"status": "RESOURCE_EXHAUSTED"}}'
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_mp3 = Path(tmpdir) / "test.mp3"
+            dummy_mp3.write_bytes(b"ID3" + b"\x00" * 128)
+            calls: list[str] = []
+
+            def fake_http(method: str, url: str, api_key: str, payload=None, timeout: int = 120):
+                calls.append(api_key)
+                if api_key == "free_k":
+                    raise GeminiClientError("Error HTTP 429", status_code=429, body=daily_body)
+                return {
+                    "choices": [{"message": {"content": '{"eventos": []}'}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55},
+                }
+
+            with patch.dict(
+                os.environ,
+                {"GEMINI_FREE_API_KEY": "free_k", "GEMINI_PAID_KEY_V2": "paid_k"},
+                clear=True,
+            ), patch("fase2_analizador.gemini_client._http_json", side_effect=fake_http), patch(
+                "fase2_analizador.gemini_client.time.sleep"
+            ) as mock_sleep:
+                res1 = analyze_audio_group(
+                    audio_path=dummy_mp3,
+                    audio_format="mp3",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+                )
+                res2 = analyze_audio_group(
+                    audio_path=dummy_mp3,
+                    audio_format="mp3",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+                )
+
+            self.assertEqual(calls, ["free_k", "paid_k", "paid_k"])
+            self.assertEqual(res1.key_source, "paid")
+            self.assertEqual(res2.key_source, "paid")
+            mock_sleep.assert_not_called()
+            cb = get_free_circuit_breaker()
+            self.assertTrue(cb.daily_exhausted)
+            self.assertEqual(cb.free_calls_attempted, 1)
+            self.assertEqual(cb.paid_calls_succeeded, 2)
+
+    def test_circuit_breaker_503_immediate_fallback_and_cooldown_recovery(self) -> None:
+        clock = {"t": 1000.0}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_mp3 = Path(tmpdir) / "test.mp3"
+            dummy_mp3.write_bytes(b"ID3" + b"\x00" * 128)
+            calls: list[str] = []
+
+            def fake_http(method: str, url: str, api_key: str, payload=None, timeout: int = 120):
+                calls.append(api_key)
+                if api_key == "free_k" and clock["t"] < 1100.0:
+                    raise GeminiClientError("Error HTTP 503 high demand", status_code=503, body="overloaded")
+                return {
+                    "choices": [{"message": {"content": '{"eventos": []}'}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55},
+                }
+
+            with patch.dict(
+                os.environ,
+                {"GEMINI_FREE_API_KEY": "free_k", "GEMINI_PAID_KEY_V2": "paid_k"},
+                clear=True,
+            ), patch("fase2_analizador.gemini_client._http_json", side_effect=fake_http), patch(
+                "fase2_analizador.gemini_client.time.monotonic", side_effect=lambda: clock["t"]
+            ), patch("fase2_analizador.gemini_client.time.sleep") as mock_sleep:
+                res1 = analyze_audio_group(
+                    audio_path=dummy_mp3,
+                    audio_format="mp3",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+                    free_cooldown_sec=150.0,
+                )
+                clock["t"] = 1050.0
+                res2 = analyze_audio_group(
+                    audio_path=dummy_mp3,
+                    audio_format="mp3",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+                    free_cooldown_sec=150.0,
+                )
+                clock["t"] = 1200.0
+                res3 = analyze_audio_group(
+                    audio_path=dummy_mp3,
+                    audio_format="mp3",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+                    free_cooldown_sec=150.0,
+                )
+
+            self.assertEqual(calls, ["free_k", "paid_k", "paid_k", "free_k"])
+            self.assertEqual(res1.key_source, "paid")
+            self.assertEqual(res2.key_source, "paid")
+            self.assertEqual(res3.key_source, "free")
+            mock_sleep.assert_not_called()
+            cb = get_free_circuit_breaker()
+            self.assertEqual(cb.free_503_fallbacks, 1)
+            self.assertEqual(cb.free_calls_succeeded, 1)
+            self.assertEqual(cb.paid_calls_succeeded, 2)
+
+    def test_free_429_short_rpm_waits_and_retries_free_before_paid(self) -> None:
+        rpm_body = '{"error": {"code": 429, "message": "Quota exceeded per minute. Please retry in 12s."}}'
+        rpm_body_5s = '{"error": {"code": 429, "message": "Quota exceeded per minute. Please retry in 5s."}}'
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_mp3 = Path(tmpdir) / "test.mp3"
+            dummy_mp3.write_bytes(b"ID3" + b"\x00" * 128)
+
+            # Caso A: 1er intento falla por RPM corto, 2do intento logra salir por Free
+            calls_a: list[str] = []
+
+            def fake_http_a(method: str, url: str, api_key: str, payload=None, timeout: int = 120):
+                calls_a.append(api_key)
+                if len(calls_a) == 1:
+                    raise GeminiClientError("Error HTTP 429", status_code=429, body=rpm_body)
+                return {
+                    "choices": [{"message": {"content": '{"eventos": []}'}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55},
+                }
+
+            with patch.dict(
+                os.environ,
+                {"GEMINI_FREE_API_KEY": "free_k", "GEMINI_PAID_KEY_V2": "paid_k"},
+                clear=True,
+            ), patch("fase2_analizador.gemini_client._http_json", side_effect=fake_http_a), patch(
+                "fase2_analizador.gemini_client.time.sleep"
+            ) as mock_sleep_a:
+                res_a = analyze_audio_group(
+                    audio_path=dummy_mp3,
+                    audio_format="mp3",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+                    free_rpm_max_retries=2,
+                    free_rpm_max_wait_sec=60.0,
+                )
+            self.assertEqual(calls_a, ["free_k", "free_k"])
+            mock_sleep_a.assert_called_once_with(15.0)
+            self.assertEqual(res_a.key_source, "free")
+            self.assertEqual(get_free_circuit_breaker().free_rpm_waits, 1)
+
+            # Caso B: persiste RPM en Free tras 2 reintentos -> activa cooldown y cae a Paid
+            reset_free_circuit_breaker()
+            calls_b: list[str] = []
+
+            def fake_http_b(method: str, url: str, api_key: str, payload=None, timeout: int = 120):
+                calls_b.append(api_key)
+                if api_key == "free_k":
+                    raise GeminiClientError("Error HTTP 429", status_code=429, body=rpm_body_5s)
+                return {
+                    "choices": [{"message": {"content": '{"eventos": []}'}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55},
+                }
+
+            with patch.dict(
+                os.environ,
+                {"GEMINI_FREE_API_KEY": "free_k", "GEMINI_PAID_KEY_V2": "paid_k"},
+                clear=True,
+            ), patch("fase2_analizador.gemini_client._http_json", side_effect=fake_http_b), patch(
+                "fase2_analizador.gemini_client.time.sleep"
+            ) as mock_sleep_b:
+                res_b = analyze_audio_group(
+                    audio_path=dummy_mp3,
+                    audio_format="mp3",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+                    free_rpm_max_retries=2,
+                    free_rpm_max_wait_sec=60.0,
+                )
+            self.assertEqual(calls_b, ["free_k", "free_k", "free_k", "paid_k"])
+            self.assertEqual(mock_sleep_b.call_count, 2)
+            self.assertEqual(res_b.key_source, "paid")
+            self.assertEqual(get_free_circuit_breaker().free_rpm_waits, 2)
 
 
 class TestCatalogAndSummaryLogic(unittest.TestCase):
@@ -489,6 +695,180 @@ class TestMotionRoiAndGrouping(unittest.TestCase):
         s_d, e_d = compute_surgical_clip_bounds(seg_sil, 100.0, 200.0, video_duration_sec=1800.0, is_silent_roi=True)
         self.assertEqual((s_d, e_d), (110.0, 165.0))
 
+    def test_partition_visual_targets_balanced_and_duration_cap(self) -> None:
+        def make_target(idx: int, dur_sec: float = 40.0):
+            seg = AudioSegmentMap(f"S{idx}", idx, "b.mp4", "2026-12-15", "10:30:01", Path("/tmp/b.mp4"), 0.0, dur_sec)
+            return (seg, float(idx * 50), float(idx * 50) + dur_sec, {"producto": f"Prod {idx}"})
+
+        expected = {
+            1: [1],
+            4: [4],
+            5: [3, 2],
+            6: [3, 3],
+            7: [4, 3],
+            9: [3, 3, 3],
+            12: [4, 4, 4],
+        }
+        for count, sizes in expected.items():
+            targets = [make_target(i) for i in range(1, count + 1)]
+            batches = partition_visual_targets(targets, max_batch_size=4, max_batch_duration_sec=220.0)
+            self.assertEqual([len(b) for b in batches], sizes, msg=f"Falló reparto para n={count}")
+
+        long_targets = [make_target(i, dur_sec=80.0) for i in range(1, 5)]
+        split_batches = partition_visual_targets(long_targets, max_batch_size=4, max_batch_duration_sec=180.0)
+        self.assertEqual([len(b) for b in split_batches], [2, 2])
+
+    def test_visual_batch_mapping_and_prompt(self) -> None:
+        v1 = VisualBatchSegmentMap(
+            clip_id="V1",
+            clip_index=1,
+            source_segment_id="S1",
+            archivo="caja_1030.mp4",
+            fecha="2026-12-15",
+            hora_inicio_bloque="10:30:01",
+            video_path=Path("/tmp/caja_1030.mp4"),
+            orig_start_sec=20.0,
+            orig_end_sec=60.0,
+            batch_start_sec=1.0,
+            batch_end_sec=41.0,
+            audio_hypothesis={
+                "producto": "Gaseosa Inca Kola 500ml",
+                "tipo_movimiento": "VENTA",
+                "monto_detectado": 3.5,
+                "metodo_pago": "NO_VISIBLE",
+                "motivo_verificacion": "Confirmar efectivo vs Yape",
+                "notas": "cliente paga en mostrador",
+            },
+        )
+        v2 = VisualBatchSegmentMap(
+            clip_id="V2",
+            clip_index=2,
+            source_segment_id="S3",
+            archivo="caja_1030.mp4",
+            fecha="2026-12-15",
+            hora_inicio_bloque="10:30:01",
+            video_path=Path("/tmp/caja_1030.mp4"),
+            orig_start_sec=120.0,
+            orig_end_sec=160.0,
+            batch_start_sec=42.0,
+            batch_end_sec=82.0,
+            audio_hypothesis=None,
+        )
+        segs = [v1, v2]
+
+        self.assertIs(map_visual_batch_event_to_segment("V2", 55.0, segs), v2)
+        self.assertIs(map_visual_batch_event_to_segment("CLIP V1", 10.0, segs), v1)
+        self.assertIs(map_visual_batch_event_to_segment("", 50.0, segs), v2)
+
+        # Segundo dentro del video combinado (55s -> +13s dentro de V2 = 133s en archivo original)
+        self.assertAlmostEqual(visual_batch_second_to_orig_second(55.0, v2), 133.0)
+        # Segundo reportado por error relativo al clip (13s -> también 133s en archivo original)
+        self.assertAlmostEqual(visual_batch_second_to_orig_second(13.0, v2), 133.0)
+
+        prompt = build_visual_batch_user_prompt(segs, 82.0)
+        self.assertIn("CLIP V1", prompt)
+        self.assertIn("CLIP V2", prompt)
+        self.assertIn("Hipótesis Paso 1", prompt)
+        self.assertIn("Ventana silenciosa ROI", prompt)
+        self.assertIn("42s..82s", prompt)
+
+        required_fields = VISUAL_BATCH_RESPONSE_SCHEMA["properties"]["eventos"]["items"]["required"]
+        self.assertIn("clip_id", required_fields)
+
+    def test_build_concat_visual_batch_synthetic_video(self) -> None:
+        import math
+        import struct
+        from fractions import Fraction
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            src_mp4 = tmp / "src_synth.mp4"
+            with av.open(str(src_mp4), mode="w") as out:
+                v_stream = out.add_stream("libx264", rate=10)
+                v_stream.width = 320
+                v_stream.height = 180
+                v_stream.pix_fmt = "yuv420p"
+                v_stream.time_base = Fraction(1, 10)
+                a_stream = out.add_stream("aac", rate=16000)
+                a_stream.layout = "mono"
+                a_stream.format = "fltp"
+                a_stream.time_base = Fraction(1, 16000)
+
+                for f_idx in range(60):  # 6 segundos @ 10 FPS
+                    im = Image.new("RGB", (320, 180), ((f_idx * 17) % 255, 80, 140))
+                    fr = av.VideoFrame.from_image(im).reformat(width=320, height=180, format="yuv420p")
+                    fr.pts = f_idx
+                    fr.time_base = Fraction(1, 10)
+                    for op in v_stream.encode(fr):
+                        out.mux(op)
+
+                a_pts = 0
+                while a_pts < 6 * 16000:
+                    chunk = 1024
+                    samples_bytes = b"".join(
+                        struct.pack("<f", 0.25 * math.sin(2.0 * math.pi * 440.0 * (a_pts + j) / 16000.0))
+                        for j in range(chunk)
+                    )
+                    af = av.AudioFrame(format="fltp", layout="mono", samples=chunk)
+                    af.sample_rate = 16000
+                    af.planes[0].update(samples_bytes)
+                    af.pts = a_pts
+                    af.time_base = Fraction(1, 16000)
+                    a_pts += chunk
+                    for op in a_stream.encode(af):
+                        out.mux(op)
+
+                for op in v_stream.encode(None):
+                    out.mux(op)
+                for op in a_stream.encode(None):
+                    out.mux(op)
+
+            batch_segs = [
+                VisualBatchSegmentMap(
+                    clip_id="V1",
+                    clip_index=1,
+                    source_segment_id="S1",
+                    archivo="src_synth.mp4",
+                    fecha="2026-12-15",
+                    hora_inicio_bloque="10:30:01",
+                    video_path=src_mp4,
+                    orig_start_sec=0.5,
+                    orig_end_sec=2.5,
+                ),
+                VisualBatchSegmentMap(
+                    clip_id="V2",
+                    clip_index=2,
+                    source_segment_id="S2",
+                    archivo="src_synth.mp4",
+                    fecha="2026-12-15",
+                    hora_inicio_bloque="10:30:01",
+                    video_path=src_mp4,
+                    orig_start_sec=3.2,
+                    orig_end_sec=5.5,
+                ),
+            ]
+            out_batch, mapped = build_concat_visual_batch(
+                batch_segs,
+                tmp / "batch_synth.mp4",
+                max_size_mb=9.5,
+                target_width=640,
+                target_fps=1.0,
+                separator_sec=1.0,
+                include_audio=True,
+            )
+            self.assertTrue(out_batch.is_file())
+            self.assertLess(out_batch.stat().st_size, 9.5 * 1024 * 1024)
+            self.assertGreaterEqual(mapped[0].batch_start_sec, 1.0)
+            self.assertGreater(mapped[0].batch_end_sec, mapped[0].batch_start_sec)
+            self.assertGreaterEqual(mapped[1].batch_start_sec, mapped[0].batch_end_sec + 1.0)
+            self.assertGreater(mapped[1].batch_end_sec, mapped[1].batch_start_sec)
+            self.assertEqual(inspect_audio(out_batch).status, "OK")
+            with av.open(str(out_batch)) as container:
+                stream_types = [s.type for s in container.streams]
+                self.assertIn("video", stream_types)
+                self.assertIn("audio", stream_types)
+                self.assertGreaterEqual(sum(1 for _ in container.decode(video=0)), 5)
+
 
 @unittest.skipUnless(SAMPLE_30M_VIDEO.is_file(), "Video de calibración local no presente")
 class TestRealVideoIntegration(unittest.TestCase):
@@ -589,3 +969,31 @@ class TestRealVideoIntegration(unittest.TestCase):
             self.assertTrue(all(p.is_file() and p.stat().st_size > 10_000 for _, p in kfs))
             with Image.open(kfs[0][1]) as im:
                 self.assertEqual(im.width, 1280)
+
+    @unittest.skipUnless(SAMPLE_0630_VIDEO.is_file(), "Video con audio 06:30 local no presente")
+    def test_build_concat_visual_batch_real_video(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            segs = [
+                VisualBatchSegmentMap("V1", 1, "S1", "a.mp4", "2026-12-15", "06:30:01", SAMPLE_0630_VIDEO, 10.0, 22.0),
+                VisualBatchSegmentMap("V2", 2, "S2", "a.mp4", "2026-12-15", "06:30:01", SAMPLE_0630_VIDEO, 40.0, 52.0),
+                VisualBatchSegmentMap("V3", 3, "S5", "a.mp4", "2026-12-15", "06:30:01", SAMPLE_0630_VIDEO, 1140.0, 1152.0),
+            ]
+            out_batch, mapped = build_concat_visual_batch(
+                segs,
+                tmp / "real_batch.mp4",
+                max_size_mb=9.5,
+                target_width=1280,
+                target_fps=1.0,
+                separator_sec=1.0,
+                include_audio=True,
+            )
+            self.assertTrue(out_batch.is_file())
+            self.assertLess(out_batch.stat().st_size, 9.5 * 1024 * 1024)
+            self.assertEqual(inspect_audio(out_batch).status, "OK")
+            self.assertGreaterEqual(mapped[0].batch_start_sec, 1.0)
+            self.assertGreaterEqual(mapped[1].batch_start_sec, mapped[0].batch_end_sec + 1.0)
+            self.assertGreaterEqual(mapped[2].batch_start_sec, mapped[1].batch_end_sec + 1.0)
+            with av.open(str(out_batch)) as container:
+                self.assertIn("video", [s.type for s in container.streams])
+                self.assertGreaterEqual(sum(1 for _ in container.decode(video=0)), 30)

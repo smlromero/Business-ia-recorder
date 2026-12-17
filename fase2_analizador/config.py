@@ -19,10 +19,15 @@ class AnalyzerConfig:
     service_tier: str = "standard"
     paid_service_tier: str = "flex"
     allow_standard_fallback: bool = False
+    free_cooldown_sec: float = 150.0
+    free_rpm_max_retries: int = 2
+    free_rpm_max_wait_sec: float = 60.0
     roi_box: Optional[List[float]] = None
     pipeline_mode: str = "hybrid"
     visual_confirm_mode: str = "video"
     visual_keyframes_count: int = 5
+    visual_batch_size: int = 4
+    visual_batch_separator_sec: float = 1.0
     video_fps: float = 1.0
     group_hours: float = 2.0
     max_group_active_min: float = 30.0
@@ -52,10 +57,15 @@ _KEY_MAP = {
     "serviceTier": "service_tier",
     "paidServiceTier": "paid_service_tier",
     "allowStandardFallback": "allow_standard_fallback",
+    "freeCooldownSec": "free_cooldown_sec",
+    "freeRpmMaxRetries": "free_rpm_max_retries",
+    "freeRpmMaxWaitSec": "free_rpm_max_wait_sec",
     "roiBox": "roi_box",
     "pipelineMode": "pipeline_mode",
     "visualConfirmMode": "visual_confirm_mode",
     "visualKeyframesCount": "visual_keyframes_count",
+    "visualBatchSize": "visual_batch_size",
+    "visualBatchSeparatorSec": "visual_batch_separator_sec",
     "videoFps": "video_fps",
     "groupHours": "group_hours",
     "maxGroupActiveMin": "max_group_active_min",
@@ -163,6 +173,9 @@ def load_config(
         raise ValueError(f"paid_service_tier inválido: {cfg.paid_service_tier!r} (usa standard|flex|batch)")
 
     cfg.allow_standard_fallback = bool(cfg.allow_standard_fallback)
+    cfg.free_cooldown_sec = max(5.0, float(cfg.free_cooldown_sec))
+    cfg.free_rpm_max_retries = max(0, min(5, int(cfg.free_rpm_max_retries)))
+    cfg.free_rpm_max_wait_sec = max(5.0, float(cfg.free_rpm_max_wait_sec))
     cfg.roi_box = validate_roi_box(cfg.roi_box)
 
     cfg.pipeline_mode = str(cfg.pipeline_mode or "hybrid").strip().lower()
@@ -174,6 +187,8 @@ def load_config(
         raise ValueError(f"visual_confirm_mode inválido: {cfg.visual_confirm_mode!r} (usa keyframes|video)")
 
     cfg.visual_keyframes_count = max(1, min(12, int(cfg.visual_keyframes_count)))
+    cfg.visual_batch_size = max(1, min(8, int(cfg.visual_batch_size)))
+    cfg.visual_batch_separator_sec = max(0.5, min(5.0, float(cfg.visual_batch_separator_sec)))
     cfg.video_fps = max(0.25, min(5.0, float(cfg.video_fps)))
     cfg.group_hours = max(0.25, float(cfg.group_hours))
     cfg.max_group_active_min = max(1.0, float(cfg.max_group_active_min))

@@ -17,7 +17,7 @@ Sistema ligero para capturar video y audio en caja con una cámara **TP-Link Tap
 - **Flujo híbrido en 2 pasos con agrupación de 2 horas (`fase2_analizador/analyzer.py`):**
   1. **Paso 1 (Audio agrupado):** concatena ventanas activas de bloques consecutivos (hasta 2 h o 30 min activos) en un MP3 ligero (`~25 tok/s`) y lo analiza en una sola llamada con **`gemini-4-hydrogen`** (`thinking: high`, prefijo estable para Implicit Caching).
   2. **Paso 2 (Verificación visual quirúrgica):** solo cuando falta producto, monto, método de pago o hay movimiento ROI sostenido sin diálogo, envía un mini-clip MP4 720p acotado a `<= 55 s` (+20 s extra al final para captar pagos en caja) o fotos clave (`--visual-mode keyframes`) para confirmar la venta, leer Yape/Plin o descartar falsas alarmas.
-- **Soporte Free -> Paid + Flex / Batch (`fase2_analizador/gemini_client.py`):** usa por defecto la clave Free Tier (`GEMINI_AUTH_KEY`), con detección inmediata de cuota diaria agotada (RPD) y respaldo automático a Paid Tier (`GEMINI_PAID_API_KEY`) en modalidad **Flex (-50 % síncrono)** y **Batch API (-50 % asíncrono)**.
+- **Soporte Free -> Paid + Flex / Batch (`fase2_analizador/gemini_client.py`):** usa por defecto la clave Free Tier (`GEMINI_FREE_API_KEY`), con detección inmediata de cuota diaria agotada (RPD) y respaldo automático a Paid Tier (`GEMINI_PAID_KEY_V2`) en modalidad **Flex (-50 % síncrono)** y **Batch API (-50 % asíncrono)**.
 
 ## Archivos principales
 - `TapoCommon.cs` — Configuración, cálculo de horarios, estado y utilidades compartidas.

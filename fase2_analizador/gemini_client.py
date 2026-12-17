@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.error
@@ -38,17 +39,117 @@ class GeminiCallResult:
     latency_sec: float = 0.0
 
 
+@dataclass
+class FreeTierCircuitBreaker:
+    """Memoria en RAM por corrida para coordinar el fallback Free -> Paid sin tocar disco."""
+
+    daily_exhausted: bool = False
+    cooldown_until: float = 0.0
+    last_reason: str = ""
+    free_calls_attempted: int = 0
+    free_calls_succeeded: int = 0
+    paid_calls_succeeded: int = 0
+    free_rpm_waits: int = 0
+    free_503_fallbacks: int = 0
+    free_rpd_exhausted_at_call: Optional[int] = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def reset(self) -> None:
+        with self._lock:
+            self.daily_exhausted = False
+            self.cooldown_until = 0.0
+            self.last_reason = ""
+            self.free_calls_attempted = 0
+            self.free_calls_succeeded = 0
+            self.paid_calls_succeeded = 0
+            self.free_rpm_waits = 0
+            self.free_503_fallbacks = 0
+            self.free_rpd_exhausted_at_call = None
+
+    def can_try_free(self, now: Optional[float] = None) -> Tuple[bool, str]:
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if self.daily_exhausted:
+                return False, "cuota diaria Free agotada en esta corrida"
+            if self.cooldown_until > current:
+                remaining = max(1.0, self.cooldown_until - current)
+                reason_suffix = f": {self.last_reason}" if self.last_reason else ""
+                return False, f"cooldown Free activo ({remaining:.0f}s restantes{reason_suffix})"
+            return True, ""
+
+    def mark_daily_exhausted(self, reason: str = "") -> None:
+        with self._lock:
+            self.daily_exhausted = True
+            self.last_reason = reason.strip()
+            if self.free_rpd_exhausted_at_call is None:
+                self.free_rpd_exhausted_at_call = self.free_calls_succeeded
+
+    def mark_cooldown(
+        self,
+        cooldown_sec: float,
+        reason: str = "",
+        now: Optional[float] = None,
+    ) -> None:
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self.cooldown_until = max(self.cooldown_until, current + max(0.0, float(cooldown_sec)))
+            if reason.strip():
+                self.last_reason = reason.strip()
+
+    def record_free_attempt(self) -> None:
+        with self._lock:
+            self.free_calls_attempted += 1
+
+    def record_free_success(self) -> None:
+        with self._lock:
+            self.free_calls_succeeded += 1
+
+    def record_paid_success(self) -> None:
+        with self._lock:
+            self.paid_calls_succeeded += 1
+
+    def record_rpm_wait(self) -> None:
+        with self._lock:
+            self.free_rpm_waits += 1
+
+    def record_503_fallback(self) -> None:
+        with self._lock:
+            self.free_503_fallbacks += 1
+
+    def summary(self, now: Optional[float] = None) -> Dict[str, Any]:
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            rem = max(0.0, self.cooldown_until - current) if not self.daily_exhausted else 0.0
+            return {
+                "daily_exhausted": self.daily_exhausted,
+                "cooldown_remaining_sec": round(rem, 1),
+                "last_reason": self.last_reason,
+                "free_calls_attempted": self.free_calls_attempted,
+                "free_calls_succeeded": self.free_calls_succeeded,
+                "paid_calls_succeeded": self.paid_calls_succeeded,
+                "free_rpm_waits": self.free_rpm_waits,
+                "free_503_fallbacks": self.free_503_fallbacks,
+                "free_rpd_exhausted_at_call": self.free_rpd_exhausted_at_call,
+            }
+
+
+_FREE_CIRCUIT_BREAKER = FreeTierCircuitBreaker()
+
+
+def get_free_circuit_breaker() -> FreeTierCircuitBreaker:
+    return _FREE_CIRCUIT_BREAKER
+
+
+def reset_free_circuit_breaker() -> None:
+    _FREE_CIRCUIT_BREAKER.reset()
+
+
 def resolve_api_keys(explicit_key: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
-    """Devuelve `(free_key, paid_key)` leyendo entorno (`GEMINI_AUTH_KEY`, `GEMINI_API_KEY`, `GEMINI_PAID_API_KEY`)."""
+    """Devuelve `(free_key, paid_key)` leyendo entorno (`GEMINI_FREE_API_KEY` = Free, `GEMINI_PAID_KEY_V2` = Paid)."""
     if explicit_key is not None and explicit_key.strip():
         return explicit_key.strip(), None
-    free_key: Optional[str] = None
-    for var_name in ("GEMINI_AUTH_KEY", "GEMINI_API_KEY"):
-        val = os.environ.get(var_name, "").strip()
-        if val:
-            free_key = val
-            break
-    paid_key = os.environ.get("GEMINI_PAID_API_KEY", "").strip() or None
+    free_key = os.environ.get("GEMINI_FREE_API_KEY", "").strip() or None
+    paid_key = os.environ.get("GEMINI_PAID_KEY_V2", "").strip() or None
     return free_key, paid_key
 
 
@@ -58,7 +159,7 @@ def get_api_key(explicit_key: Optional[str] = None) -> str:
     if key:
         return key
     raise GeminiClientError(
-        "Falta la variable de entorno GEMINI_AUTH_KEY (o GEMINI_API_KEY / GEMINI_PAID_API_KEY). "
+        "Falta la variable de entorno GEMINI_FREE_API_KEY (Free) o GEMINI_PAID_KEY_V2 (Paid). "
         "Guárdala antes de ejecutar el análisis con IA."
     )
 
@@ -143,7 +244,7 @@ def validate_api_key(api_key: Optional[str] = None) -> None:
         msg = str(exc)
         if exc.status_code in (400, 401, 403) or "API_KEY_INVALID" in msg:
             raise GeminiClientError(
-                "La clave GEMINI_AUTH_KEY/GEMINI_API_KEY configurada fue rechazada por Gemini API. "
+                "La clave GEMINI_FREE_API_KEY configurada fue rechazada por Gemini API. "
                 "Verifica que esté activa en Google AI Studio y sin espacios."
             ) from exc
         raise
@@ -293,6 +394,21 @@ def _is_daily_quota_error(body: str) -> bool:
     return delay_s is not None and delay_s > 300.0
 
 
+def _is_short_rpm_error(body: str, max_wait_sec: float = 60.0) -> Tuple[bool, Optional[float]]:
+    if _is_daily_quota_error(body):
+        return False, None
+    retry_s = _parse_retry_delay_sec(body)
+    if retry_s is not None:
+        return (retry_s < float(max_wait_sec)), retry_s
+    if re.search(
+        r"(per\s+minute|PerMinute|RequestsPerMinute|TokensPerMinute|\bRPM\b|\bTPM\b)",
+        body or "",
+        flags=re.IGNORECASE,
+    ):
+        return True, None
+    return False, None
+
+
 def _call_chat_completions(
     messages: List[Dict[str, Any]],
     response_schema: Optional[Dict[str, Any]],
@@ -303,14 +419,18 @@ def _call_chat_completions(
     paid_service_tier: str = "flex",
     allow_standard_fallback: bool = False,
     fallback_model: str = "",
+    free_cooldown_sec: float = 150.0,
+    free_rpm_max_retries: int = 2,
+    free_rpm_max_wait_sec: float = 60.0,
 ) -> GeminiCallResult:
-    """Ejecuta `chat/completions` con reintentos, soporte Flex y fallback automático Free -> Paid."""
+    """Ejecuta `chat/completions` con reintentos, soporte Flex, Circuit Breaker RAM y fallback Free -> Paid."""
     free_key, paid_key = resolve_api_keys(api_key)
     if not free_key and not paid_key:
         raise GeminiClientError(
-            "Falta GEMINI_AUTH_KEY / GEMINI_API_KEY / GEMINI_PAID_API_KEY en variables de entorno."
+            "Falta GEMINI_FREE_API_KEY / GEMINI_PAID_KEY_V2 en variables de entorno."
         )
 
+    breaker = _FREE_CIRCUIT_BREAKER
     req_tier_clean = (service_tier or "standard").strip().lower()
     paid_tier_clean = (paid_service_tier or "flex").strip().lower()
 
@@ -325,12 +445,21 @@ def _call_chat_completions(
             routes.append((primary_key, primary_src, "standard", model, 120))
     else:
         if free_key is not None:
-            routes.append((free_key, "free", "standard", model, 120))
             if paid_key is not None:
                 eff_paid_tier = "flex" if paid_tier_clean == "flex" else "standard"
+                can_free, skip_reason = breaker.can_try_free()
+                if can_free:
+                    routes.append((free_key, "free", "standard", model, 120))
+                else:
+                    print(
+                        f"    [Circuit Breaker] Omitiendo FREE ({skip_reason}); "
+                        f"usando PAID ({eff_paid_tier})."
+                    )
                 routes.append((paid_key, "paid", eff_paid_tier, model, 600 if eff_paid_tier == "flex" else 120))
                 if eff_paid_tier == "flex" and allow_standard_fallback:
                     routes.append((paid_key, "paid", "standard", model, 120))
+            else:
+                routes.append((free_key, "free", "standard", model, 120))
         elif paid_key is not None:
             eff_paid_tier = "flex" if paid_tier_clean == "flex" else "standard"
             routes.append((paid_key, "paid", eff_paid_tier, model, 600 if eff_paid_tier == "flex" else 120))
@@ -352,6 +481,7 @@ def _call_chat_completions(
     for route_idx, (r_key, r_src, r_tier, r_model, r_timeout) in enumerate(routes):
         if route_idx > 0:
             print(f"    [Fallback API] Cambiando a clave {r_src.upper()} ({r_model}, tier={r_tier})...")
+        has_paid_fallback = any(rt[1] == "paid" for rt in routes[route_idx + 1 :])
         use_strict = response_schema is not None
         attempt = 0
         while True:
@@ -363,11 +493,17 @@ def _call_chat_completions(
                 service_tier=r_tier if r_tier == "flex" else None,
                 use_strict_schema=use_strict,
             )
+            if r_src == "free":
+                breaker.record_free_attempt()
             t0 = time.monotonic()
             try:
                 resp_json = _http_json("POST", url, r_key, payload=payload, timeout=r_timeout)
                 latency = round(time.monotonic() - t0, 2)
                 parsed = _parse_chat_json_response(resp_json)
+                if r_src == "free":
+                    breaker.record_free_success()
+                elif r_src == "paid":
+                    breaker.record_paid_success()
                 return GeminiCallResult(
                     data=parsed,
                     model_used=r_model,
@@ -384,16 +520,75 @@ def _call_chat_completions(
                 ):
                     use_strict = False
                     continue
-                # En 429 con clave Paid disponible para fallback, saltar directo sin agotar todos los sleeps
-                if exc.status_code == 429 and r_src == "free" and route_idx + 1 < len(routes):
-                    break
-                if exc.status_code == 429 and _is_daily_quota_error(exc.body):
-                    hint = _extract_quota_hint(exc.body)
+
+                if r_src == "free" and exc.status_code in (503, 504) and has_paid_fallback:
+                    breaker.record_503_fallback()
+                    breaker.mark_cooldown(
+                        free_cooldown_sec,
+                        reason=f"HTTP {exc.status_code} alta demanda",
+                    )
                     print(
-                        f"    [Cuota diaria agotada] {r_src.upper()}/{r_model}: "
-                        f"{hint or 'límite diario RPD alcanzado'}; omitiendo reintentos."
+                        f"    [Alta demanda Free] HTTP {exc.status_code} -> salto directo a PAID "
+                        f"y cooldown Free de {int(round(free_cooldown_sec))}s."
                     )
                     break
+
+                if exc.status_code == 429 and _is_daily_quota_error(exc.body):
+                    hint = _extract_quota_hint(exc.body)
+                    if r_src == "free":
+                        breaker.mark_daily_exhausted(reason=hint or "límite diario RPD alcanzado")
+                        ok_count = breaker.free_calls_succeeded
+                        print(
+                            f"    [Cuota diaria agotada] {r_src.upper()}/{r_model}: "
+                            f"{hint or 'límite diario RPD alcanzado'} "
+                            f"(tras {ok_count} llamada(s) Free exitosas); omitiendo reintentos."
+                        )
+                    else:
+                        print(
+                            f"    [Cuota diaria agotada] {r_src.upper()}/{r_model}: "
+                            f"{hint or 'límite diario RPD alcanzado'}; omitiendo reintentos."
+                        )
+                    break
+
+                if r_src == "free" and exc.status_code == 429:
+                    is_short_rpm, retry_s = _is_short_rpm_error(
+                        exc.body,
+                        max_wait_sec=free_rpm_max_wait_sec,
+                    )
+                    if is_short_rpm and attempt < free_rpm_max_retries:
+                        wait_s = min(
+                            float(free_rpm_max_wait_sec) + 3.0,
+                            (retry_s + 3.0)
+                            if retry_s is not None
+                            else float(backoffs_429[min(attempt, len(backoffs_429) - 1)]),
+                        )
+                        hint = _extract_quota_hint(exc.body)
+                        hint_part = f" | {hint}" if hint else ""
+                        breaker.record_rpm_wait()
+                        print(
+                            f"    [Free RPM {attempt + 1}/{free_rpm_max_retries}] "
+                            f"{r_src.upper()}/{r_tier} (429): esperando {wait_s:.0f}s para conservar Free...{hint_part}"
+                        )
+                        time.sleep(wait_s)
+                        attempt += 1
+                        continue
+                    if is_short_rpm and attempt >= free_rpm_max_retries and has_paid_fallback:
+                        breaker.mark_cooldown(
+                            free_cooldown_sec,
+                            reason="429 RPM persistente en Free",
+                        )
+                        print(
+                            f"    [Free RPM agotado] Reintentos RPM agotados en Free -> salto a PAID "
+                            f"y cooldown Free de {int(round(free_cooldown_sec))}s."
+                        )
+                        break
+                    if not is_short_rpm and has_paid_fallback:
+                        breaker.mark_cooldown(
+                            free_cooldown_sec,
+                            reason="HTTP 429 en Free",
+                        )
+                        break
+
                 cur_backoffs = backoffs_429 if exc.status_code == 429 else backoffs_5xx
                 if _is_retryable_error(exc) and attempt < len(cur_backoffs):
                     if exc.status_code == 429:
@@ -434,6 +629,9 @@ def analyze_video_clip(
     paid_service_tier: str = "flex",
     allow_standard_fallback: bool = False,
     fallback_model: str = "",
+    free_cooldown_sec: float = 150.0,
+    free_rpm_max_retries: int = 2,
+    free_rpm_max_wait_sec: float = 60.0,
     return_meta: bool = False,
 ) -> Any:
     """Envía un clip MP4 inline (base64) a `/v1beta/openai/chat/completions`."""
@@ -463,6 +661,9 @@ def analyze_video_clip(
         paid_service_tier=paid_service_tier,
         allow_standard_fallback=allow_standard_fallback,
         fallback_model=fallback_model,
+        free_cooldown_sec=free_cooldown_sec,
+        free_rpm_max_retries=free_rpm_max_retries,
+        free_rpm_max_wait_sec=free_rpm_max_wait_sec,
     )
     return res if return_meta else res.data
 
@@ -480,6 +681,9 @@ def analyze_audio_group(
     paid_service_tier: str = "flex",
     allow_standard_fallback: bool = False,
     fallback_model: str = "",
+    free_cooldown_sec: float = 150.0,
+    free_rpm_max_retries: int = 2,
+    free_rpm_max_wait_sec: float = 60.0,
 ) -> GeminiCallResult:
     """Envía un archivo MP3/WAV agrupado vía `input_audio` (Paso 1 híbrido)."""
     path = Path(audio_path)
@@ -503,6 +707,9 @@ def analyze_audio_group(
         paid_service_tier=paid_service_tier,
         allow_standard_fallback=allow_standard_fallback,
         fallback_model=fallback_model,
+        free_cooldown_sec=free_cooldown_sec,
+        free_rpm_max_retries=free_rpm_max_retries,
+        free_rpm_max_wait_sec=free_rpm_max_wait_sec,
     )
 
 
@@ -518,6 +725,9 @@ def analyze_keyframes(
     paid_service_tier: str = "flex",
     allow_standard_fallback: bool = False,
     fallback_model: str = "",
+    free_cooldown_sec: float = 150.0,
+    free_rpm_max_retries: int = 2,
+    free_rpm_max_wait_sec: float = 60.0,
 ) -> GeminiCallResult:
     """Envía una secuencia de fotogramas JPEG nítidos (Paso 2 visual quirúrgico)."""
     if not frame_paths:
@@ -548,6 +758,9 @@ def analyze_keyframes(
         paid_service_tier=paid_service_tier,
         allow_standard_fallback=allow_standard_fallback,
         fallback_model=fallback_model,
+        free_cooldown_sec=free_cooldown_sec,
+        free_rpm_max_retries=free_rpm_max_retries,
+        free_rpm_max_wait_sec=free_rpm_max_wait_sec,
     )
 
 

@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
+import math
 from pathlib import Path
 import shutil
 import tempfile
@@ -23,6 +24,7 @@ from .gemini_client import (
     build_batch_request_entry,
     build_chat_messages,
     get_batch_status,
+    get_free_circuit_breaker,
     resolve_api_keys,
     submit_batch_jsonl,
     validate_api_key,
@@ -32,6 +34,8 @@ from .motion_filter import (
     ActiveWindow,
     AudioReport,
     AudioSegmentMap,
+    VisualBatchSegmentMap,
+    build_concat_visual_batch,
     compress_clip_for_api,
     concat_second_to_orig_second,
     cut_clip,
@@ -40,13 +44,17 @@ from .motion_filter import (
     extract_keyframes,
     inspect_audio,
     map_concat_second_to_segment,
+    map_visual_batch_event_to_segment,
+    visual_batch_second_to_orig_second,
 )
 from .prompt_builder import (
     AUDIO_STEP1_RESPONSE_SCHEMA,
     OPENAI_RESPONSE_SCHEMA,
+    VISUAL_BATCH_RESPONSE_SCHEMA,
     build_analysis_prompt,
     build_audio_group_user_prompt,
     build_static_system_prompt,
+    build_visual_batch_user_prompt,
     build_visual_confirm_user_prompt,
     compute_exact_time,
     deduplicate_overlap_events,
@@ -338,6 +346,9 @@ def _process_video_direct_clips(
             paid_service_tier=cfg.paid_service_tier,
             allow_standard_fallback=cfg.allow_standard_fallback,
             fallback_model=cfg.fallback_model,
+            free_cooldown_sec=cfg.free_cooldown_sec,
+            free_rpm_max_retries=cfg.free_rpm_max_retries,
+            free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
             return_meta=True,
         )
         last_model_label = f"{res.model_used} ({cfg.reasoning_effort}/video-{cfg.video_fps}fps)"
@@ -452,6 +463,47 @@ def compute_surgical_clip_bounds(
     return round(v_start, 2), round(v_end, 2)
 
 
+def partition_visual_targets(
+    targets: List[Tuple[AudioSegmentMap, float, float, Optional[Dict[str, Any]]]],
+    max_batch_size: int = 4,
+    max_batch_duration_sec: float = 220.0,
+) -> List[List[Tuple[AudioSegmentMap, float, float, Optional[Dict[str, Any]]]]]:
+    """Reparte clips quirúrgicos de Paso 2 en lotes balanceados y acotados por duración total."""
+    n = len(targets)
+    if n == 0:
+        return []
+    batch_cap = max(1, int(max_batch_size))
+    if batch_cap <= 1 or n == 1:
+        return [[t] for t in targets]
+
+    num_batches = math.ceil(n / float(batch_cap))
+    q, r = divmod(n, num_batches)
+    prelim: List[List[Tuple[AudioSegmentMap, float, float, Optional[Dict[str, Any]]]]] = []
+    cursor = 0
+    for idx in range(num_batches):
+        size = q + (1 if idx < r else 0)
+        prelim.append(targets[cursor : cursor + size])
+        cursor += size
+
+    dur_cap = max(30.0, float(max_batch_duration_sec))
+    final_batches: List[List[Tuple[AudioSegmentMap, float, float, Optional[Dict[str, Any]]]]] = []
+    for chunk in prelim:
+        cur_sub: List[Tuple[AudioSegmentMap, float, float, Optional[Dict[str, Any]]]] = []
+        cur_dur = 0.0
+        for item in chunk:
+            item_dur = max(1.0, float(item[2]) - float(item[1]))
+            if cur_sub and (cur_dur + item_dur) > dur_cap:
+                final_batches.append(cur_sub)
+                cur_sub = [item]
+                cur_dur = item_dur
+            else:
+                cur_sub.append(item)
+                cur_dur += item_dur
+        if cur_sub:
+            final_batches.append(cur_sub)
+    return final_batches
+
+
 def _process_hybrid_group(
     group: List[PreparedVideo],
     group_idx: int,
@@ -464,6 +516,7 @@ def _process_hybrid_group(
     """Ejecuta el flujo híbrido en 2 pasos (Audio agrupado -> Verificación visual quirúrgica) sobre 1 paquete."""
     group_dir = work_dir / f"grupo_{group_idx:02d}"
     group_dir.mkdir(parents=True, exist_ok=True)
+    breaker = get_free_circuit_breaker()
 
     segments: List[AudioSegmentMap] = []
     seg_counter = 0
@@ -525,6 +578,9 @@ def _process_hybrid_group(
         paid_service_tier=cfg.paid_service_tier,
         allow_standard_fallback=cfg.allow_standard_fallback,
         fallback_model=cfg.fallback_model,
+        free_cooldown_sec=cfg.free_cooldown_sec,
+        free_rpm_max_retries=cfg.free_rpm_max_retries,
+        free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
     )
     _accumulate_usage(stats, res1)
     audio_events = res1.data.get("eventos", []) or []
@@ -616,11 +672,16 @@ def _process_hybrid_group(
     visual_targets = [
         t for t_idx, t in enumerate(visual_targets) if t[3] is not None or t_idx in kept_silent_indices
     ]
-    print(f"  [Paso 2 - Visual] {len(visual_targets)} verificación(es) quirúrgica(s) ({cfg.visual_confirm_mode})...")
 
-    for v_idx, (seg, v_start, v_end, hyp) in enumerate(visual_targets, 1):
+    def _run_single_visual_target(
+        vis_dir: Path,
+        idx_label: str,
+        seg: AudioSegmentMap,
+        v_start: float,
+        v_end: float,
+        hyp: Optional[Dict[str, Any]],
+    ) -> None:
         pv = pv_by_file[seg.archivo]
-        vis_dir = group_dir / f"vis_{v_idx:02d}_{seg.segment_id}"
         if cfg.visual_confirm_mode == "video":
             raw_v = vis_dir / "vis_raw.mp4"
             cut_clip(pv.video_path, raw_v, v_start, v_end, include_audio=True)
@@ -652,6 +713,9 @@ def _process_hybrid_group(
                 paid_service_tier=cfg.paid_service_tier,
                 allow_standard_fallback=cfg.allow_standard_fallback,
                 fallback_model=cfg.fallback_model,
+                free_cooldown_sec=cfg.free_cooldown_sec,
+                free_rpm_max_retries=cfg.free_rpm_max_retries,
+                free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
                 return_meta=True,
             )
         else:
@@ -665,7 +729,7 @@ def _process_hybrid_group(
                 quality=80,
             )
             if not kf_pairs:
-                continue
+                return
             base_sec = parse_hms_seconds(seg.hora_inicio_bloque) or 0
             ts_labels = [
                 f"{format_hms(base_sec + int(round(t_s)))} (+{int(round(t_s - v_start))}s)"
@@ -691,14 +755,18 @@ def _process_hybrid_group(
                 paid_service_tier=cfg.paid_service_tier,
                 allow_standard_fallback=cfg.allow_standard_fallback,
                 fallback_model=cfg.fallback_model,
+                free_cooldown_sec=cfg.free_cooldown_sec,
+                free_rpm_max_retries=cfg.free_rpm_max_retries,
+                free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
             )
 
         _accumulate_usage(stats, res2)
         vis_events = res2.data.get("eventos", []) or []
         label_src = hyp.get("producto") if hyp else "silencio-ROI"
         print(
-            f"    - Check {v_idx}/{len(visual_targets)} ({seg.segment_id}, {label_src}): "
-            f"-> {len(vis_events)} evento(s) | {res2.latency_sec:.1f}s | "
+            f"    - Check {idx_label} ({seg.segment_id}, {label_src}): "
+            f"-> {len(vis_events)} evento(s) | {res2.latency_sec:.1f}s "
+            f"[{res2.key_source.upper()}/{res2.tier_used}] | "
             f"in={res2.usage.get('prompt_tokens', 0)} (cache={res2.usage.get('cached_tokens', 0)})"
         )
         for ev in vis_events:
@@ -713,9 +781,126 @@ def _process_hybrid_group(
             ev["_source"] = "visual"
             events_by_file[seg.archivo].append(ev)
 
+    num_visual_calls = 0
+    used_visual_batch = False
+    if cfg.visual_confirm_mode == "video" and cfg.visual_batch_size > 1 and len(visual_targets) >= 2:
+        batches = partition_visual_targets(visual_targets, max_batch_size=cfg.visual_batch_size)
+        print(
+            f"  [Paso 2 - Visual] {len(visual_targets)} verificación(es) quirúrgica(s) "
+            f"agrupadas en {len(batches)} lote(s) de hasta {cfg.visual_batch_size} clips (video)..."
+        )
+        for b_idx, batch in enumerate(batches, 1):
+            num_visual_calls += 1
+            if len(batch) == 1:
+                seg, v_start, v_end, hyp = batch[0]
+                _run_single_visual_target(
+                    group_dir / f"lote_{b_idx:02d}_{seg.segment_id}",
+                    f"{b_idx}/{len(batches)}",
+                    seg,
+                    v_start,
+                    v_end,
+                    hyp,
+                )
+                continue
+
+            used_visual_batch = True
+            batch_dir = group_dir / f"lote_{b_idx:02d}"
+            batch_segments: List[VisualBatchSegmentMap] = []
+            for i, (seg, v_start, v_end, hyp) in enumerate(batch, 1):
+                pv = pv_by_file[seg.archivo]
+                batch_segments.append(
+                    VisualBatchSegmentMap(
+                        clip_id=f"V{i}",
+                        clip_index=i,
+                        source_segment_id=seg.segment_id,
+                        archivo=seg.archivo,
+                        fecha=seg.fecha,
+                        hora_inicio_bloque=seg.hora_inicio_bloque,
+                        video_path=pv.video_path,
+                        orig_start_sec=v_start,
+                        orig_end_sec=v_end,
+                        audio_hypothesis=hyp,
+                    )
+                )
+
+            batch_video_path, batch_segments = build_concat_visual_batch(
+                batch_segments,
+                batch_dir / f"lote_{b_idx:02d}.mp4",
+                max_size_mb=cfg.max_inline_clip_mb,
+                target_width=1280,
+                target_fps=cfg.video_fps,
+                separator_sec=cfg.visual_batch_separator_sec,
+                include_audio=True,
+            )
+            total_batch_sec = batch_segments[-1].batch_end_sec if batch_segments else 0.0
+            batch_mb = batch_video_path.stat().st_size / (1024 * 1024)
+            u_prompt = build_visual_batch_user_prompt(batch_segments, total_batch_sec)
+            res2 = analyze_video_clip(
+                file_path=batch_video_path,
+                prompt=u_prompt,
+                response_schema=VISUAL_BATCH_RESPONSE_SCHEMA,
+                model=cfg.gemini_model,
+                reasoning_effort=cfg.reasoning_effort,
+                system_prompt=system_prompt,
+                service_tier=cfg.service_tier,
+                paid_service_tier=cfg.paid_service_tier,
+                allow_standard_fallback=cfg.allow_standard_fallback,
+                fallback_model=cfg.fallback_model,
+                free_cooldown_sec=cfg.free_cooldown_sec,
+                free_rpm_max_retries=cfg.free_rpm_max_retries,
+                free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
+                return_meta=True,
+            )
+            _accumulate_usage(stats, res2)
+            vis_events = res2.data.get("eventos", []) or []
+            clips_desc = ", ".join(f"{bs.clip_id}({bs.source_segment_id})" for bs in batch_segments)
+            print(
+                f"    - Lote {b_idx}/{len(batches)} [{clips_desc}] ({batch_mb:.2f} MB, {total_batch_sec:.0f}s) "
+                f"-> {len(vis_events)} evento(s) | {res2.latency_sec:.1f}s "
+                f"[{res2.key_source.upper()}/{res2.tier_used}] | "
+                f"in={res2.usage.get('prompt_tokens', 0)} (cache={res2.usage.get('cached_tokens', 0)})"
+            )
+            for ev in vis_events:
+                if not isinstance(ev, dict):
+                    continue
+                b_ini = float(ev.get("segundo_en_clip", 0) or 0)
+                b_fin = float(ev.get("segundo_fin_clip", b_ini) or b_ini)
+                vseg = map_visual_batch_event_to_segment(
+                    clip_id=str(ev.get("clip_id", "") or ""),
+                    batch_sec=b_ini,
+                    batch_segments=batch_segments,
+                )
+                if vseg is None:
+                    continue
+                orig_s = visual_batch_second_to_orig_second(b_ini, vseg)
+                orig_e = visual_batch_second_to_orig_second(max(b_ini, b_fin), vseg)
+                if orig_e < orig_s:
+                    orig_e = orig_s
+                ev["_archivo"] = vseg.archivo
+                ev["_clip_offset_sec"] = 0.0
+                ev["segundo_en_clip"] = int(round(orig_s))
+                ev["segundo_fin_clip"] = int(round(orig_e))
+                ev["_abs_start_sec"] = orig_s
+                ev["_abs_end_sec"] = orig_e
+                ev["_source"] = "visual_batch"
+                events_by_file[vseg.archivo].append(ev)
+    else:
+        print(f"  [Paso 2 - Visual] {len(visual_targets)} verificación(es) quirúrgica(s) ({cfg.visual_confirm_mode})...")
+        for v_idx, (seg, v_start, v_end, hyp) in enumerate(visual_targets, 1):
+            num_visual_calls += 1
+            _run_single_visual_target(
+                group_dir / f"vis_{v_idx:02d}_{seg.segment_id}",
+                f"{v_idx}/{len(visual_targets)}",
+                seg,
+                v_start,
+                v_end,
+                hyp,
+            )
+
     now_str = datetime.now(ZoneInfo(cfg.timezone)).strftime("%Y-%m-%d %H:%M:%S")
     touched_dates: set[str] = set()
     total_movements_group = 0
+    step2_tag = "hybrid-2p-lote" if used_visual_batch else "hybrid-2p"
 
     for pv in group:
         clean_ev = deduplicate_overlap_events(events_by_file.get(pv.row.archivo, []), window_sec=25.0)
@@ -731,7 +916,7 @@ def _process_hybrid_group(
                 pv.active_minutes,
                 pv.audio.status,
                 len(movement_rows),
-                f"{res1.model_used} ({cfg.reasoning_effort}/hybrid-2p)",
+                f"{res1.model_used} ({cfg.reasoning_effort}/{step2_tag})",
                 now_str,
                 "PROCESADO",
             ]
@@ -747,10 +932,17 @@ def _process_hybrid_group(
     p_tok = stats["prompt_tokens"]
     c_tok = stats["cached_tokens"]
     cache_pct = round(100.0 * c_tok / p_tok, 1) if p_tok > 0 else 0.0
+    cb_info = breaker.summary()
     print(
         f"  [Resumen Grupo {group_idx}] movimientos={total_movements_group} | "
-        f"llamadas=1+{len(visual_targets)} | tokens_in={p_tok} (cached={c_tok}, {cache_pct}%) | "
+        f"llamadas=1+{num_visual_calls} ({len(visual_targets)} clips) | "
+        f"tokens_in={p_tok} (cached={c_tok}, {cache_pct}%) | "
         f"tokens_out={stats['completion_tokens']} | thinking={stats['reasoning_tokens']}"
+    )
+    print(
+        f"  [Circuit Breaker RAM] free_ok={cb_info['free_calls_succeeded']}/{cb_info['free_calls_attempted']} | "
+        f"paid_ok={cb_info['paid_calls_succeeded']} | free_agotada={cb_info['daily_exhausted']} | "
+        f"rpm_esperas={cb_info['free_rpm_waits']} | saltos_503={cb_info['free_503_fallbacks']}"
     )
     return catalog
 
@@ -821,8 +1013,8 @@ def _prepare_batch_jsonl_for_groups(
         print(f"Consulta luego con: python3 -m fase2_analizador --batch-status {batch_obj.get('id')}")
     elif submit:
         print(
-            "Aviso: El modo Batch API (-50%) requiere Paid Tier (`GEMINI_PAID_API_KEY`). "
-            "No se encontró `GEMINI_PAID_API_KEY`, así que el JSONL quedó listo localmente sin enviarse."
+            "Aviso: El modo Batch API (-50%) requiere Paid Tier (`GEMINI_PAID_KEY_V2`). "
+            "No se encontró `GEMINI_PAID_KEY_V2`, así que el JSONL quedó listo localmente sin enviarse."
         )
 
 
@@ -884,6 +1076,9 @@ def _run_compare_fps(
             paid_service_tier=cfg.paid_service_tier,
             allow_standard_fallback=cfg.allow_standard_fallback,
             fallback_model=cfg.fallback_model,
+            free_cooldown_sec=cfg.free_cooldown_sec,
+            free_rpm_max_retries=cfg.free_rpm_max_retries,
+            free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
             return_meta=True,
         )
         rows_summary.append((label, size_mb, res))
@@ -937,6 +1132,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["keyframes", "video"],
         help="Modo visual para Paso 2: keyframes (fotos) o video (mini-clip).",
     )
+    parser.add_argument(
+        "--visual-batch-size",
+        dest="visual_batch_size",
+        type=int,
+        help="Máximo de clips visuales agrupados por llamada en Paso 2 (default 4, 1=individual).",
+    )
     parser.add_argument("--fps", dest="video_fps", type=float, help="FPS para modo video (ej. 1.0 o 0.5).")
     parser.add_argument("--group-hours", dest="group_hours", type=float, help="Horas máximas por paquete agrupado (ej. 2.0).")
     parser.add_argument(
@@ -950,6 +1151,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="service_tier",
         choices=["standard", "flex", "batch"],
         help="Modalidad de inferencia API: standard (Free/Paid), flex (-50%% síncrono Paid) o batch (-50%% asíncrono Paid).",
+    )
+    parser.add_argument(
+        "--free-cooldown-sec",
+        dest="free_cooldown_sec",
+        type=float,
+        help="Segundos de cooldown en RAM para Free Tier tras 503 o RPM persistente (default 150).",
+    )
+    parser.add_argument(
+        "--free-rpm-retries",
+        dest="free_rpm_max_retries",
+        type=int,
+        help="Reintentos máximos en Free Tier ante 429 RPM corto antes de saltar a Paid (default 2).",
     )
     parser.add_argument("--batch-status", dest="batch_status", help="Consulta el estado de un lote Batch API por su ID.")
     parser.add_argument("--compare-fps", action="store_true", help="Compara 1.0 FPS vs 0.5 FPS sobre el video seleccionado sin tocar Sheets.")
@@ -969,10 +1182,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             "reasoning_effort": args.reasoning_effort,
             "pipeline_mode": args.pipeline_mode,
             "visual_confirm_mode": args.visual_confirm_mode,
+            "visual_batch_size": args.visual_batch_size,
             "video_fps": args.video_fps,
             "group_hours": args.group_hours,
             "max_group_active_min": args.max_group_active_min,
             "service_tier": args.service_tier,
+            "free_cooldown_sec": args.free_cooldown_sec,
+            "free_rpm_max_retries": args.free_rpm_max_retries,
         },
     )
 

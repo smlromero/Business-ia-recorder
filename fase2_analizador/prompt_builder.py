@@ -111,6 +111,61 @@ OPENAI_RESPONSE_SCHEMA: Dict[str, Any] = {
 }
 
 
+VISUAL_BATCH_RESPONSE_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "eventos": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "clip_id": {"type": "string"},
+                    "segundo_en_clip": {"type": "integer"},
+                    "segundo_fin_clip": {"type": "integer"},
+                    "hora_reloj_camara": {"type": "string"},
+                    "tipo_movimiento": {
+                        "type": "string",
+                        "enum": ["VENTA", "INGRESO_MERCADERIA", "EGRESO_CAJA", "REVISAR"],
+                    },
+                    "producto": {"type": "string"},
+                    "categoria": {"type": "string"},
+                    "presentacion": {"type": "string"},
+                    "cantidad": {"type": "number"},
+                    "monto_detectado": {"type": ["number", "null"]},
+                    "metodo_pago": {
+                        "type": "string",
+                        "enum": ["EFECTIVO", "DIGITAL", "NO_VISIBLE"],
+                    },
+                    "confianza": {
+                        "type": "string",
+                        "enum": ["ALTA", "MEDIA", "BAJA"],
+                    },
+                    "notas": {"type": "string"},
+                },
+                "required": [
+                    "clip_id",
+                    "segundo_en_clip",
+                    "segundo_fin_clip",
+                    "hora_reloj_camara",
+                    "tipo_movimiento",
+                    "producto",
+                    "categoria",
+                    "presentacion",
+                    "cantidad",
+                    "monto_detectado",
+                    "metodo_pago",
+                    "confianza",
+                    "notas",
+                ],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["eventos"],
+    "additionalProperties": False,
+}
+
+
 AUDIO_STEP1_RESPONSE_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -376,6 +431,60 @@ Reglas finales:
 - Transcribe `hora_reloj_camara` (`HH:MM:SS`) tal como aparece en la esquina superior izquierda en el instante de la entrega o cobro (o `""` si no se lee).
 - Observa balanza, bolsas (ej. camote/cebolla/chifles/pan), botellas, pantalla de celular (Yape/Plin) o billetes/monedas.
 - Devuelve JSON con la clave `"eventos"` siguiendo exactamente el esquema."""
+
+
+def build_visual_batch_user_prompt(
+    batch_segments: List[Any],
+    total_video_sec: float,
+) -> str:
+    """Prompt dinámico de Paso 2 para analizar un lote visual con separadores `CLIP V1..Vk`."""
+    clip_blocks: List[str] = []
+    for seg in batch_segments:
+        base_sec = parse_hms_seconds(seg.hora_inicio_bloque) or 0
+        real_ini = format_hms(base_sec + int(round(seg.orig_start_sec)))
+        real_fin = format_hms(base_sec + int(round(seg.orig_end_sec)))
+        b1 = int(round(seg.batch_start_sec))
+        b2 = int(round(seg.batch_end_sec))
+        m1, s1 = divmod(b1, 60)
+        m2, s2 = divmod(b2, 60)
+
+        hyp = getattr(seg, "audio_hypothesis", None)
+        if isinstance(hyp, dict):
+            hyp_desc = (
+                f"  Hipótesis Paso 1 (audio): producto={hyp.get('producto')} | "
+                f"tipo={hyp.get('tipo_movimiento')} | monto={hyp.get('monto_detectado')} | "
+                f"pago={hyp.get('metodo_pago')} | "
+                f"motivo={hyp.get('motivo_verificacion') or 'Confirmar producto, monto y método de pago'} | "
+                f"notas={hyp.get('notas')}"
+            )
+        else:
+            hyp_desc = (
+                "  Ventana silenciosa ROI (sin evento en audio): verifica si hubo venta silenciosa, ingreso "
+                "o egreso; si solo es limpieza, vendedor acomodando solo o falsa alarma, NO emitas evento para este clip_id."
+            )
+
+        clip_blocks.append(
+            f"- CLIP {seg.clip_id} (origen {seg.source_segment_id}) | "
+            f"video {m1:02d}:{s1:02d}-{m2:02d}:{s2:02d} ({b1}s..{b2}s) | "
+            f"archivo={seg.archivo} | hora_real {real_ini}-{real_fin}\n{hyp_desc}"
+        )
+
+    clips_table = "\n".join(clip_blocks)
+    clip_ids_hint = ", ".join(f'"{seg.clip_id}"' for seg in batch_segments)
+
+    return f"""PASO 2 (VERIFICACIÓN VISUAL POR LOTES — {len(batch_segments)} ESCENAS INDEPENDIENTES):
+Estás viendo un video MP4 de {int(round(total_video_sec))} segundos que agrupa {len(batch_segments)} recortes quirúrgicos independientes, cada uno precedido por una pantalla oscura con el título `CLIP V1`, `CLIP V2`, etc.
+
+MAPA EXACTO DE CLIPS EN ESTE VIDEO:
+{clips_table}
+
+INSTRUCCIONES ESTRICTAS DEL LOTE VISUAL:
+1. Cada `CLIP V1..Vk` es una escena independiente. NUNCA mezcles productos, precios ni métodos de pago de un clip con los de otro clip.
+2. En cada evento devuelto indica el `clip_id` exacto ({clip_ids_hint}) según la tarjeta separadora previa a esa escena.
+3. Indica `segundo_en_clip` y `segundo_fin_clip` en segundos dentro de ESTE video combinado (dentro del rango `Xs..Ys` indicado para ese clip).
+4. Transcribe `hora_reloj_camara` (`HH:MM:SS`) tal como aparece en la esquina superior izquierda en el instante de la entrega o cobro (o `""` si está ilegible).
+5. Conserva el monto o detalle escuchado con claridad en la hipótesis del Paso 1 salvo contradicción visual evidente; si confirmas que en un clip NO hubo transacción real, NO emitas evento para ese `clip_id`.
+6. Observa balanza, bolsas, botellas, pantalla de celular (Yape/Plin) o billetes/monedas y devuelve únicamente JSON válido con `"eventos"`."""
 
 
 def build_analysis_prompt(
