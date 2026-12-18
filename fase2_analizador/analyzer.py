@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
 import shutil
+import signal
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from .config import AnalyzerConfig, load_config
 from .drive_sync import DriveSync, IndexVideoRow
 from .gemini_client import (
+    FreeQuotaExhaustedError,
     GeminiCallResult,
+    GeminiClient,
     GeminiClientError,
     analyze_audio_group,
     analyze_keyframes,
@@ -63,6 +67,18 @@ from .prompt_builder import (
     parse_hms_seconds,
 )
 from .sheets_store import SheetsStore
+from .orchestrator import (
+    LockAcquisitionError,
+    ProcessLock,
+    evaluate_schedule_phase,
+    get_operational_date,
+    get_pacific_quota_day,
+    select_next_dispatch,
+    split_lanes,
+    validate_drive_file_ready,
+    validate_local_video_integrity,
+)
+from .quota_tracker import FileRetryStore, FreeTierPacer, QuotaTelemetryLogger
 
 
 @dataclass
@@ -1168,7 +1184,216 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--compare-fps", action="store_true", help="Compara 1.0 FPS vs 0.5 FPS sobre el video seleccionado sin tocar Sheets.")
     parser.add_argument("--min-duration-min", type=float, default=None, help="Duración mínima en minutos para incluir videos.")
     parser.add_argument("--force", action="store_true", help="Permite procesar aunque ya aparezca marcado como analizado.")
+    parser.add_argument("--run-cycle", action="store_true", help="Ejecuta un único ciclo del orquestador automático y termina.")
+    parser.add_argument("--watch", action="store_true", help="Ejecuta el orquestador en bucle continuo compatible con systemd.")
     return parser
+
+
+def _run_orchestrated_cycle(
+    cfg: AnalyzerConfig,
+    gemini_client: GeminiClient,
+    retry_store: FileRetryStore,
+    last_pacific_day: Optional[str] = None,
+) -> Tuple[int, str]:
+    """Ejecuta un único ciclo del orquestador protegido por ProcessLock."""
+    logs_dir = Path(getattr(cfg, "logs_dir", "logs"))
+    lock_path = logs_dir / "fase2_watch.lock"
+    tz_lima = ZoneInfo(getattr(cfg, "timezone", "America/Lima"))
+    now_utc = datetime.now(timezone.utc)
+    now_lima = now_utc.astimezone(tz_lima)
+
+    pacific_day = get_pacific_quota_day(now_utc)
+    if last_pacific_day is not None and pacific_day != last_pacific_day:
+        gemini_client.reset_rpd_state()
+        print(f"[Orquestador] Cambio de día en America/Los_Angeles ({last_pacific_day} -> {pacific_day}): RPD reiniciado en RAM.")
+
+    sla_deadline = getattr(cfg, "sla_deadline", "03:45")
+    sla_rescue_start = getattr(cfg, "sla_rescue_start", "03:20")
+    cutoff_time = getattr(cfg, "operational_cutoff_time", "23:00")
+    max_wait_min = int(getattr(cfg, "max_wait_before_flush_min", 150))
+    min_age_sec = int(getattr(cfg, "min_file_age_sec", 120))
+
+    op_date = get_operational_date(now_lima, sla_deadline=sla_deadline)
+    phase = evaluate_schedule_phase(
+        now_lima,
+        sla_rescue_start=sla_rescue_start,
+        sla_deadline=sla_deadline,
+    )
+
+    try:
+        with ProcessLock(lock_path):
+            drive = DriveSync(
+                cfg.drive_folder_id,
+                backend=cfg.google_backend,
+                credentials_file=cfg.google_credentials_file,
+            )
+            sheets = SheetsStore(
+                cfg.spreadsheet_id,
+                backend=cfg.google_backend,
+                credentials_file=cfg.google_credentials_file,
+            )
+
+            base_tmp = Path(cfg.temp_dir) if cfg.temp_dir else None
+            work_dir = Path(tempfile.mkdtemp(prefix="fase2_cycle_", dir=str(base_tmp) if base_tmp else None))
+            try:
+                _, index_rows, _ = drive.read_index_general(work_dir)
+                processed_sheet = sheets.load_processed_videos()
+                lane1_rows, lane2_rows = split_lanes(
+                    rows=index_rows,
+                    processed_videos=processed_sheet,
+                    operational_date=op_date,
+                    cutoff_time=cutoff_time,
+                )
+
+                plan = select_next_dispatch(
+                    lane1_rows=lane1_rows,
+                    lane2_rows=lane2_rows,
+                    now_lima=now_lima,
+                    phase=phase,
+                    group_hours=cfg.group_hours,
+                    max_wait_before_flush_min=max_wait_min,
+                    free_rpd_exhausted=gemini_client.is_free_rpd_exhausted(),
+                )
+
+                print(
+                    f"[Ciclo {now_lima.strftime('%Y-%m-%d %H:%M:%S')}] "
+                    f"op_date={op_date} | phase={phase.value} | action={plan.action} | "
+                    f"lane={plan.lane} | {plan.reason}"
+                )
+
+                if plan.action == "WAIT_FOR_RESET" or not plan.rows:
+                    return 0, pacific_day
+
+                ready_pvs: List[PreparedVideo] = []
+                for row in plan.rows:
+                    metadata = drive.get_video_metadata(row.fecha, row.archivo)
+                    is_ready, ready_reason = validate_drive_file_ready(
+                        row=row,
+                        metadata=metadata,
+                        now_utc=now_utc,
+                        min_age_sec=min_age_sec,
+                    )
+                    if not is_ready:
+                        print(f"  [Capa 2] {row.archivo} omitido sin fallo: {ready_reason}")
+                        continue
+
+                    video_dir = work_dir / row.archivo.replace(".mp4", "")
+                    video_dir.mkdir(parents=True, exist_ok=True)
+                    video_path = video_dir / row.archivo
+                    drive.download_video(row.fecha, row.archivo, video_path)
+
+                    ok_integrity, int_reason = validate_local_video_integrity(video_path)
+                    if not ok_integrity:
+                        count, exhausted = retry_store.record_failure(row.archivo)
+                        print(
+                            f"  [Capa 3] {row.archivo} falló integridad ({count}/{retry_store.max_retries}): {int_reason}"
+                        )
+                        if exhausted:
+                            now_str = datetime.now(tz_lima).strftime("%Y-%m-%d %H:%M:%S")
+                            sheets.record_processed_video(
+                                [
+                                    row.archivo,
+                                    row.fecha,
+                                    row.hora_inicio,
+                                    row.duracion_min,
+                                    0.0,
+                                    "ERROR",
+                                    0,
+                                    "CAPA3_INTEGRIDAD",
+                                    now_str,
+                                    "ERROR_ARCHIVO",
+                                ]
+                            )
+                            print(f"  [Capa 3] {row.archivo} alcanzó máximo de reintentos -> marcado ERROR_ARCHIVO.")
+                        continue
+
+                    retry_store.clear(row.archivo)
+                    ready_pvs.append(_prepare_video(row, cfg, drive, work_dir, local_video=video_path))
+
+                if not ready_pvs:
+                    print("  [Ciclo] Ningún video del lote superó Capa 2/3 en este ciclo.")
+                    return 0, pacific_day
+
+                catalog = sheets.load_catalog()
+                gemini_client.allow_paid_fallback = plan.allow_paid_fallback
+
+                hybrid_ready: List[PreparedVideo] = []
+                try:
+                    for pv in ready_pvs:
+                        if not pv.windows:
+                            _record_empty_video(pv, cfg, drive, sheets)
+                        elif cfg.pipeline_mode == "video" or pv.audio.status != "OK":
+                            catalog = _process_video_direct_clips(pv, cfg, drive, sheets, catalog)
+                        else:
+                            hybrid_ready.append(pv)
+
+                    if hybrid_ready:
+                        groups = group_prepared_videos(
+                            hybrid_ready,
+                            group_hours=cfg.group_hours,
+                            max_active_min=cfg.max_group_active_min,
+                        )
+                        for g_idx, grp in enumerate(groups, 1):
+                            catalog = _process_hybrid_group(
+                                group=grp,
+                                group_idx=g_idx,
+                                cfg=cfg,
+                                drive=drive,
+                                sheets=sheets,
+                                catalog=catalog,
+                                work_dir=work_dir,
+                            )
+                except FreeQuotaExhaustedError as exc:
+                    print(f"  [Orquestador] Cuota Free RPD agotada en este ciclo: {exc}")
+                return 0, pacific_day
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+    except LockAcquisitionError as exc:
+        print(f"[Orquestador] {exc}")
+        return 0, pacific_day
+
+
+def _run_watch_loop(cfg: AnalyzerConfig) -> int:
+    """Bucle continuo compatible con systemd con manejo limpio de SIGTERM/SIGINT."""
+    stop_requested = False
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        print(f"\n[Watch] Señal {signum} recibida; cerrando limpiamente tras el ciclo actual...")
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    logs_dir = Path(getattr(cfg, "logs_dir", "logs"))
+    pacer = FreeTierPacer(min_interval_sec=float(getattr(cfg, "free_min_interval_sec", 60.0)))
+    telemetry = QuotaTelemetryLogger(log_dir=logs_dir)
+    retry_store = FileRetryStore(
+        state_path=logs_dir / "file_retries.json",
+        max_retries=int(getattr(cfg, "max_file_retries", 3)),
+    )
+    gemini_client = GeminiClient(allow_paid_fallback=False, pacer=pacer, telemetry=telemetry)
+    poll_sec = max(5, int(getattr(cfg, "poll_interval_sec", 900)))
+    last_pacific_day: Optional[str] = None
+
+    print(f"[Watch] Iniciando bucle continuo (pollIntervalSec={poll_sec}s)...")
+    while not stop_requested:
+        _, last_pacific_day = _run_orchestrated_cycle(
+            cfg=cfg,
+            gemini_client=gemini_client,
+            retry_store=retry_store,
+            last_pacific_day=last_pacific_day,
+        )
+        if stop_requested:
+            break
+        slept = 0
+        while slept < poll_sec and not stop_requested:
+            step = min(5, poll_sec - slept)
+            time.sleep(step)
+            slept += step
+
+    print("[Watch] Apagado limpio completado.")
+    return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1196,6 +1421,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         status_obj = get_batch_status(args.batch_status)
         print(json.dumps(status_obj, ensure_ascii=False, indent=2))
         return 0
+
+    if args.watch:
+        return _run_watch_loop(cfg)
+
+    if args.run_cycle:
+        logs_dir = Path(getattr(cfg, "logs_dir", "logs"))
+        pacer = FreeTierPacer(min_interval_sec=float(getattr(cfg, "free_min_interval_sec", 60.0)))
+        telemetry = QuotaTelemetryLogger(log_dir=logs_dir)
+        retry_store = FileRetryStore(
+            state_path=logs_dir / "file_retries.json",
+            max_retries=int(getattr(cfg, "max_file_retries", 3)),
+        )
+        gemini_client = GeminiClient(allow_paid_fallback=False, pacer=pacer, telemetry=telemetry)
+        code, _ = _run_orchestrated_cycle(
+            cfg=cfg,
+            gemini_client=gemini_client,
+            retry_store=retry_store,
+        )
+        return code
 
     if args.local_video and not Path(args.local_video).is_dir() and not args.target_file:
         print("Error: --local-video como archivo requiere indicar --file <nombre_archivo.mp4>.")

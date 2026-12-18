@@ -16,6 +16,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from .quota_tracker import FreeTierPacer, QuotaTelemetryLogger
+
 
 OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 
@@ -27,6 +29,10 @@ class GeminiClientError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.body = body
+
+
+class FreeQuotaExhaustedError(RuntimeError):
+    """Error explícito cuando la cuota diaria Free (RPD) está agotada y Paid está deshabilitado."""
 
 
 @dataclass
@@ -422,15 +428,27 @@ def _call_chat_completions(
     free_cooldown_sec: float = 150.0,
     free_rpm_max_retries: int = 2,
     free_rpm_max_wait_sec: float = 60.0,
+    allow_paid_fallback: bool = True,
+    pacer: Optional[FreeTierPacer] = None,
+    telemetry: Optional[QuotaTelemetryLogger] = None,
 ) -> GeminiCallResult:
     """Ejecuta `chat/completions` con reintentos, soporte Flex, Circuit Breaker RAM y fallback Free -> Paid."""
     free_key, paid_key = resolve_api_keys(api_key)
+    if not allow_paid_fallback:
+        paid_key = None
     if not free_key and not paid_key:
+        if not allow_paid_fallback:
+            raise GeminiClientError(
+                "Falta GEMINI_FREE_API_KEY en variables de entorno (allow_paid_fallback=False)."
+            )
         raise GeminiClientError(
             "Falta GEMINI_FREE_API_KEY / GEMINI_PAID_KEY_V2 en variables de entorno."
         )
 
     breaker = _FREE_CIRCUIT_BREAKER
+    if not allow_paid_fallback and breaker.daily_exhausted:
+        raise FreeQuotaExhaustedError("Cuota diaria Free (RPD) agotada en esta corrida.")
+
     req_tier_clean = (service_tier or "standard").strip().lower()
     paid_tier_clean = (paid_service_tier or "flex").strip().lower()
 
@@ -495,6 +513,9 @@ def _call_chat_completions(
             )
             if r_src == "free":
                 breaker.record_free_attempt()
+                if pacer is not None:
+                    pacer.wait_if_needed("FREE")
+            key_type = "FREE" if r_src == "free" else "PAID_FLEX"
             t0 = time.monotonic()
             try:
                 resp_json = _http_json("POST", url, r_key, payload=payload, timeout=r_timeout)
@@ -504,6 +525,8 @@ def _call_chat_completions(
                     breaker.record_free_success()
                 elif r_src == "paid":
                     breaker.record_paid_success()
+                if telemetry is not None:
+                    telemetry.log_event(key_type, "OK", f"{r_model} ({r_tier})")
                 return GeminiCallResult(
                     data=parsed,
                     model_used=r_model,
@@ -521,29 +544,40 @@ def _call_chat_completions(
                     use_strict = False
                     continue
 
-                if r_src == "free" and exc.status_code in (503, 504) and has_paid_fallback:
-                    breaker.record_503_fallback()
-                    breaker.mark_cooldown(
-                        free_cooldown_sec,
-                        reason=f"HTTP {exc.status_code} alta demanda",
-                    )
-                    print(
-                        f"    [Alta demanda Free] HTTP {exc.status_code} -> salto directo a PAID "
-                        f"y cooldown Free de {int(round(free_cooldown_sec))}s."
-                    )
-                    break
+                if r_src == "free" and exc.status_code in (503, 504):
+                    if telemetry is not None:
+                        telemetry.log_event("FREE", "TRANSIENT_503", f"HTTP {exc.status_code}")
+                    if has_paid_fallback:
+                        breaker.record_503_fallback()
+                        breaker.mark_cooldown(
+                            free_cooldown_sec,
+                            reason=f"HTTP {exc.status_code} alta demanda",
+                        )
+                        print(
+                            f"    [Alta demanda Free] HTTP {exc.status_code} -> salto directo a PAID "
+                            f"y cooldown Free de {int(round(free_cooldown_sec))}s."
+                        )
+                        break
 
                 if exc.status_code == 429 and _is_daily_quota_error(exc.body):
                     hint = _extract_quota_hint(exc.body)
                     if r_src == "free":
                         breaker.mark_daily_exhausted(reason=hint or "límite diario RPD alcanzado")
+                        if telemetry is not None:
+                            telemetry.log_event("FREE", "RPD_EXHAUSTED", hint or "límite diario RPD alcanzado")
                         ok_count = breaker.free_calls_succeeded
                         print(
                             f"    [Cuota diaria agotada] {r_src.upper()}/{r_model}: "
                             f"{hint or 'límite diario RPD alcanzado'} "
                             f"(tras {ok_count} llamada(s) Free exitosas); omitiendo reintentos."
                         )
+                        if not allow_paid_fallback:
+                            raise FreeQuotaExhaustedError(
+                                f"Cuota diaria Free (RPD) agotada: {hint or 'límite diario RPD alcanzado'}"
+                            ) from exc
                     else:
+                        if telemetry is not None:
+                            telemetry.log_event("PAID_FLEX", "RPD_EXHAUSTED", hint or "límite diario RPD alcanzado")
                         print(
                             f"    [Cuota diaria agotada] {r_src.upper()}/{r_model}: "
                             f"{hint or 'límite diario RPD alcanzado'}; omitiendo reintentos."
@@ -551,6 +585,8 @@ def _call_chat_completions(
                     break
 
                 if r_src == "free" and exc.status_code == 429:
+                    if telemetry is not None:
+                        telemetry.log_event("FREE", "RPM_429", _extract_quota_hint(exc.body) or "HTTP 429")
                     is_short_rpm, retry_s = _is_short_rpm_error(
                         exc.body,
                         max_wait_sec=free_rpm_max_wait_sec,
@@ -612,6 +648,8 @@ def _call_chat_completions(
                     time.sleep(wait_s)
                     attempt += 1
                     continue
+                if telemetry is not None and not (r_src == "free" and exc.status_code in (429, 503, 504)):
+                    telemetry.log_event(key_type, "ERROR", str(exc)[:200])
                 break
 
     raise GeminiClientError(str(last_exc or "Error desconocido en chat/completions"))
@@ -633,6 +671,9 @@ def analyze_video_clip(
     free_rpm_max_retries: int = 2,
     free_rpm_max_wait_sec: float = 60.0,
     return_meta: bool = False,
+    allow_paid_fallback: bool = True,
+    pacer: Optional[FreeTierPacer] = None,
+    telemetry: Optional[QuotaTelemetryLogger] = None,
 ) -> Any:
     """Envía un clip MP4 inline (base64) a `/v1beta/openai/chat/completions`."""
     path = Path(file_path)
@@ -664,6 +705,9 @@ def analyze_video_clip(
         free_cooldown_sec=free_cooldown_sec,
         free_rpm_max_retries=free_rpm_max_retries,
         free_rpm_max_wait_sec=free_rpm_max_wait_sec,
+        allow_paid_fallback=allow_paid_fallback,
+        pacer=pacer,
+        telemetry=telemetry,
     )
     return res if return_meta else res.data
 
@@ -684,6 +728,9 @@ def analyze_audio_group(
     free_cooldown_sec: float = 150.0,
     free_rpm_max_retries: int = 2,
     free_rpm_max_wait_sec: float = 60.0,
+    allow_paid_fallback: bool = True,
+    pacer: Optional[FreeTierPacer] = None,
+    telemetry: Optional[QuotaTelemetryLogger] = None,
 ) -> GeminiCallResult:
     """Envía un archivo MP3/WAV agrupado vía `input_audio` (Paso 1 híbrido)."""
     path = Path(audio_path)
@@ -710,6 +757,9 @@ def analyze_audio_group(
         free_cooldown_sec=free_cooldown_sec,
         free_rpm_max_retries=free_rpm_max_retries,
         free_rpm_max_wait_sec=free_rpm_max_wait_sec,
+        allow_paid_fallback=allow_paid_fallback,
+        pacer=pacer,
+        telemetry=telemetry,
     )
 
 
@@ -728,6 +778,9 @@ def analyze_keyframes(
     free_cooldown_sec: float = 150.0,
     free_rpm_max_retries: int = 2,
     free_rpm_max_wait_sec: float = 60.0,
+    allow_paid_fallback: bool = True,
+    pacer: Optional[FreeTierPacer] = None,
+    telemetry: Optional[QuotaTelemetryLogger] = None,
 ) -> GeminiCallResult:
     """Envía una secuencia de fotogramas JPEG nítidos (Paso 2 visual quirúrgico)."""
     if not frame_paths:
@@ -761,7 +814,48 @@ def analyze_keyframes(
         free_cooldown_sec=free_cooldown_sec,
         free_rpm_max_retries=free_rpm_max_retries,
         free_rpm_max_wait_sec=free_rpm_max_wait_sec,
+        allow_paid_fallback=allow_paid_fallback,
+        pacer=pacer,
+        telemetry=telemetry,
     )
+
+
+class GeminiClient:
+    """Cliente stateful ligero para orquestación continua con pacer, telemetría y control de fallback."""
+
+    def __init__(
+        self,
+        allow_paid_fallback: bool = True,
+        pacer: Optional[FreeTierPacer] = None,
+        telemetry: Optional[QuotaTelemetryLogger] = None,
+    ) -> None:
+        self.allow_paid_fallback = allow_paid_fallback
+        self.pacer = pacer
+        self.telemetry = telemetry
+
+    def is_free_rpd_exhausted(self) -> bool:
+        return bool(_FREE_CIRCUIT_BREAKER.daily_exhausted)
+
+    def reset_rpd_state(self) -> None:
+        reset_free_circuit_breaker()
+
+    def analyze_video_clip(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("allow_paid_fallback", self.allow_paid_fallback)
+        kwargs.setdefault("pacer", self.pacer)
+        kwargs.setdefault("telemetry", self.telemetry)
+        return analyze_video_clip(*args, **kwargs)
+
+    def analyze_audio_group(self, *args: Any, **kwargs: Any) -> GeminiCallResult:
+        kwargs.setdefault("allow_paid_fallback", self.allow_paid_fallback)
+        kwargs.setdefault("pacer", self.pacer)
+        kwargs.setdefault("telemetry", self.telemetry)
+        return analyze_audio_group(*args, **kwargs)
+
+    def analyze_keyframes(self, *args: Any, **kwargs: Any) -> GeminiCallResult:
+        kwargs.setdefault("allow_paid_fallback", self.allow_paid_fallback)
+        kwargs.setdefault("pacer", self.pacer)
+        kwargs.setdefault("telemetry", self.telemetry)
+        return analyze_keyframes(*args, **kwargs)
 
 
 def build_batch_request_entry(

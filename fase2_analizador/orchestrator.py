@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
@@ -280,6 +281,49 @@ def validate_drive_file_ready(
     return True, "OK"
 
 
+class LockAcquisitionError(RuntimeError):
+    """Error lanzado cuando ya existe un archivo .lock activo de otra ejecución."""
+
+
+class ProcessLock:
+    """Context manager multiplataforma con creación atómica (`O_CREAT | O_EXCL`) para evitar paralelismo."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = Path(lock_path)
+        self._acquired = False
+
+    def __enter__(self) -> "ProcessLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        try:
+            fd = os.open(str(self.lock_path), flags, 0o644)
+        except FileExistsError as exc:
+            raise LockAcquisitionError(
+                f"Ya existe una ejecución activa (candado ocupado: {self.lock_path})."
+            ) from exc
+        except OSError as exc:
+            raise LockAcquisitionError(
+                f"No se pudo adquirir el candado {self.lock_path}: {exc}"
+            ) from exc
+
+        try:
+            payload = f"pid={os.getpid()}\ntimestamp={datetime.now(timezone.utc).isoformat()}\n"
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+
+        self._acquired = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._acquired:
+            try:
+                self.lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._acquired = False
+
+
 def validate_local_video_integrity(video_path: Path) -> Tuple[bool, str]:
     """Capa 3: verifica con PyAV que el .mp4 local tenga pista de video legible y duración > 0."""
     if not video_path.is_file():
@@ -300,3 +344,46 @@ def validate_local_video_integrity(video_path: Path) -> Tuple[bool, str]:
         return False, f"Error abriendo video con PyAV: {exc}"
 
     return True, "OK"
+
+
+class LockAcquisitionError(RuntimeError):
+    """Error lanzado cuando ya existe un archivo .lock activo de otra ejecución."""
+
+
+class ProcessLock:
+    """Context manager multiplataforma con creación atómica (`O_CREAT | O_EXCL`) para evitar paralelismo."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = Path(lock_path)
+        self._acquired = False
+
+    def __enter__(self) -> "ProcessLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        try:
+            fd = os.open(str(self.lock_path), flags, 0o644)
+        except FileExistsError as exc:
+            raise LockAcquisitionError(
+                f"Ya existe una ejecución activa (candado ocupado: {self.lock_path})."
+            ) from exc
+        except OSError as exc:
+            raise LockAcquisitionError(
+                f"No se pudo adquirir el candado {self.lock_path}: {exc}"
+            ) from exc
+
+        try:
+            payload = f"pid={os.getpid()}\ntimestamp={datetime.now(timezone.utc).isoformat()}\n"
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+
+        self._acquired = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._acquired:
+            try:
+                self.lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._acquired = False
