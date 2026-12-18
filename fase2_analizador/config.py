@@ -36,6 +36,16 @@ class AnalyzerConfig:
     max_inline_clip_mb: float = 9.5
     currency_symbol: str = "S/"
     timezone: str = "America/Lima"
+    quota_reset_timezone: str = "America/Los_Angeles"
+    operational_cutoff_time: str = "23:00"
+    sla_deadline: str = "03:45"
+    sla_rescue_start: str = "03:20"
+    poll_interval_sec: int = 900
+    max_wait_before_flush_min: int = 150
+    free_min_interval_sec: float = 60.0
+    min_file_age_sec: int = 120
+    max_file_retries: int = 3
+    logs_dir: str = "logs"
     min_video_duration_min: float = 1.0
     motion_sample_step_sec: int = 3
     motion_threshold_rms: float = 9.0
@@ -76,6 +86,16 @@ _KEY_MAP = {
     "maxInlineClipMB": "max_inline_clip_mb",
     "currencySymbol": "currency_symbol",
     "timezone": "timezone",
+    "quotaResetTimezone": "quota_reset_timezone",
+    "operationalCutoffTime": "operational_cutoff_time",
+    "slaDeadline": "sla_deadline",
+    "slaRescueStart": "sla_rescue_start",
+    "pollIntervalSec": "poll_interval_sec",
+    "maxWaitBeforeFlushMin": "max_wait_before_flush_min",
+    "freeMinIntervalSec": "free_min_interval_sec",
+    "minFileAgeSec": "min_file_age_sec",
+    "maxFileRetries": "max_file_retries",
+    "logsDir": "logs_dir",
     "minVideoDurationMin": "min_video_duration_min",
     "motionSampleStepSec": "motion_sample_step_sec",
     "motionThresholdRms": "motion_threshold_rms",
@@ -224,5 +244,15 @@ def load_config(
     cfg.clip_merge_gap_sec = max(0, int(cfg.clip_merge_gap_sec))
     cfg.clip_max_duration_sec = max(30, int(cfg.clip_max_duration_sec))
     cfg.clip_overlap_sec = max(0, min(cfg.clip_overlap_sec, cfg.clip_max_duration_sec // 3))
+    cfg.quota_reset_timezone = str(cfg.quota_reset_timezone or "America/Los_Angeles").strip()
+    cfg.operational_cutoff_time = str(cfg.operational_cutoff_time or "23:00").strip()
+    cfg.sla_deadline = str(cfg.sla_deadline or "03:45").strip()
+    cfg.sla_rescue_start = str(cfg.sla_rescue_start or "03:20").strip()
+    cfg.poll_interval_sec = max(30, int(cfg.poll_interval_sec))
+    cfg.max_wait_before_flush_min = max(1, int(cfg.max_wait_before_flush_min))
+    cfg.free_min_interval_sec = max(0.0, float(cfg.free_min_interval_sec))
+    cfg.min_file_age_sec = max(0, int(cfg.min_file_age_sec))
+    cfg.max_file_retries = max(1, int(cfg.max_file_retries))
+    cfg.logs_dir = str(cfg.logs_dir or "logs").strip()
 
     return cfg
