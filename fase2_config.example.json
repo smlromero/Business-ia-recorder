@@ -1,6 +1,8 @@
 {
   "driveFolderId": "REEMPLAZAR_CON_ID_CARPETA_GRABACIONES_NEGOCIO",
   "spreadsheetId": "REEMPLAZAR_CON_ID_CONTROL_NEGOCIO_IA",
+  "googleBackend": "auto",
+  "googleCredentialsFile": "",
   "geminiModel": "gemini-4-hydrogen",
   "reasoningEffort": "high",
   "fallbackModel": "",

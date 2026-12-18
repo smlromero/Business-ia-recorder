@@ -8,6 +8,8 @@ client_secret*.json
 *.key
 *.pem
 credentials*.json
+*service-account*.json
+google_credentials.json
 token*.json
 
 # Python
@@ -36,3 +38,4 @@ logs/
 indice_*.csv
 estado_actual.json
 stop.signal
+*.lock

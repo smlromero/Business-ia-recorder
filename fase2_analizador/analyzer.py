@@ -1208,8 +1208,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Error de API Key Gemini: {exc}")
             return 1
 
-    drive = DriveSync(cfg.drive_folder_id)
-    sheets = SheetsStore(cfg.spreadsheet_id)
+    drive = DriveSync(
+        cfg.drive_folder_id,
+        backend=cfg.google_backend,
+        credentials_file=cfg.google_credentials_file,
+    )
+    sheets = SheetsStore(
+        cfg.spreadsheet_id,
+        backend=cfg.google_backend,
+        credentials_file=cfg.google_credentials_file,
+    )
 
     base_tmp = Path(cfg.temp_dir) if cfg.temp_dir else None
     work_dir = Path(tempfile.mkdtemp(prefix="fase2_", dir=str(base_tmp) if base_tmp else None))

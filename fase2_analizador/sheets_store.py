@@ -1,4 +1,4 @@
-"""Lectura y escritura incremental en el Google Sheet `Control_Negocio_IA` vía `gsheets` CLI."""
+"""Lectura y escritura incremental en el Google Sheet `Control_Negocio_IA` (`google_api` o `gsheets` CLI)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from .google_backend import GoogleSheetsApiClient, resolve_google_backend
 from .prompt_builder import normalize_product_key
 
 
@@ -192,10 +193,14 @@ def compute_top_products(movimientos_rows: List[List[Any]], fecha_video: str, li
 class SheetsStore:
     """Cliente de alto nivel para las 4 pestañas de `Control_Negocio_IA`."""
 
-    def __init__(self, spreadsheet_id: str):
+    def __init__(self, spreadsheet_id: str, backend: str = "auto", credentials_file: str = ""):
         if not spreadsheet_id:
             raise ValueError("Falta spreadsheetId en la configuración.")
         self.spreadsheet_id = spreadsheet_id
+        self.backend = resolve_google_backend(backend, credentials_file)
+        self._api_client: Optional[GoogleSheetsApiClient] = (
+            GoogleSheetsApiClient(credentials_file) if self.backend == "google_api" else None
+        )
 
     @staticmethod
     def _run_gsheets(args: List[str]) -> str:
@@ -212,6 +217,8 @@ class SheetsStore:
         return proc.stdout
 
     def read_range(self, range_a1: str) -> List[List[Any]]:
+        if self._api_client is not None:
+            return self._api_client.read_range(self.spreadsheet_id, range_a1)
         out = self._run_gsheets(["readonly", "read", self.spreadsheet_id, range_a1, "--json"])
         if not out.strip():
             return []
@@ -224,6 +231,9 @@ class SheetsStore:
 
     def batch_ops(self, ops: List[Dict[str, Any]]) -> None:
         if not ops:
+            return
+        if self._api_client is not None:
+            self._api_client.batch_ops(self.spreadsheet_id, ops)
             return
         with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:
             json.dump(ops, tf, ensure_ascii=False, indent=2)

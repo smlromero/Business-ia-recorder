@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional
 class AnalyzerConfig:
     drive_folder_id: str = ""
     spreadsheet_id: str = ""
+    google_backend: str = "auto"
+    google_credentials_file: str = ""
     gemini_model: str = "gemini-4-hydrogen"
     reasoning_effort: str = "high"
     fallback_model: str = ""
@@ -50,6 +52,8 @@ class AnalyzerConfig:
 _KEY_MAP = {
     "driveFolderId": "drive_folder_id",
     "spreadsheetId": "spreadsheet_id",
+    "googleBackend": "google_backend",
+    "googleCredentialsFile": "google_credentials_file",
     "geminiModel": "gemini_model",
     "reasoningEffort": "reasoning_effort",
     "thinkingLevel": "reasoning_effort",
@@ -140,6 +144,18 @@ def load_config(
     if env_sheet:
         cfg.spreadsheet_id = env_sheet
 
+    env_backend = os.environ.get("FASE2_GOOGLE_BACKEND", "").strip()
+    if env_backend:
+        cfg.google_backend = env_backend
+
+    env_creds = os.environ.get("FASE2_GOOGLE_CREDENTIALS_FILE", "").strip()
+    if env_creds:
+        cfg.google_credentials_file = env_creds
+    elif not str(cfg.google_credentials_file or "").strip():
+        env_app_creds = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+        if env_app_creds:
+            cfg.google_credentials_file = env_app_creds
+
     env_model = os.environ.get("FASE2_GEMINI_MODEL", "").strip()
     if env_model:
         cfg.gemini_model = env_model
@@ -158,6 +174,11 @@ def load_config(
                 setattr(cfg, attr_name, val)
 
     # Normalizar y validar opciones
+    cfg.google_backend = str(cfg.google_backend or "auto").strip().lower()
+    if cfg.google_backend not in ("auto", "google_api", "cli"):
+        raise ValueError(f"google_backend inválido: {cfg.google_backend!r} (usa auto|google_api|cli)")
+    cfg.google_credentials_file = str(cfg.google_credentials_file or "").strip()
+
     cfg.gemini_model = str(cfg.gemini_model or "gemini-4-hydrogen").strip()
     cfg.reasoning_effort = str(cfg.reasoning_effort or "high").strip().lower()
     if cfg.reasoning_effort not in ("", "low", "medium", "high", "xhigh"):

@@ -1,4 +1,4 @@
-"""Sincronización con Google Drive usando el CLI oficial `gdrive`."""
+"""Sincronización con Google Drive usando backend dual (`google_api` o `gdrive` CLI)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 import subprocess
 from typing import Any, Dict, List, Optional
+
+from .google_backend import GoogleDriveApiClient, resolve_google_backend
 
 
 EXPECTED_COLUMNS = [
@@ -110,12 +112,16 @@ def update_csv_analizado_ia(csv_text: str, archivo: str, new_status: str = "SI")
 
 
 class DriveSync:
-    """Acceso controlado a `Grabaciones_Negocio/` en Google Drive vía `gdrive` CLI."""
+    """Acceso controlado a `Grabaciones_Negocio/` en Google Drive (`google_api` o `gdrive` CLI)."""
 
-    def __init__(self, root_folder_id: str):
+    def __init__(self, root_folder_id: str, backend: str = "auto", credentials_file: str = ""):
         if not root_folder_id:
             raise ValueError("Falta driveFolderId en la configuración.")
         self.root_folder_id = root_folder_id
+        self.backend = resolve_google_backend(backend, credentials_file)
+        self._api_client: Optional[GoogleDriveApiClient] = (
+            GoogleDriveApiClient(credentials_file) if self.backend == "google_api" else None
+        )
 
     @staticmethod
     def _run_gdrive(args: List[str]) -> str:
@@ -132,6 +138,8 @@ class DriveSync:
         return proc.stdout
 
     def list_folder_items(self, folder_id: str) -> List[Dict[str, Any]]:
+        if self._api_client is not None:
+            return self._api_client.list_folder_items(folder_id)
         out = self._run_gdrive(["readonly", "ls", folder_id, "--json"])
         data = json.loads(out or "[]")
         if isinstance(data, dict):
@@ -146,9 +154,28 @@ class DriveSync:
                 return str(item.get("id", ""))
         return None
 
+    def get_video_metadata(self, fecha: str, archivo: str) -> Optional[Dict[str, Any]]:
+        """Devuelve metadatos (`id`, `name`, `size`, `modifiedTime`) del video en Drive o `None`."""
+        day_folder_id = self.find_child_id(self.root_folder_id, fecha)
+        if not day_folder_id:
+            return None
+        target = archivo.strip().lower()
+        for item in self.list_folder_items(day_folder_id):
+            if str(item.get("name", "")).strip().lower() == target:
+                return {
+                    "id": str(item.get("id", "")),
+                    "name": str(item.get("name", "")),
+                    "size": item.get("size"),
+                    "modifiedTime": item.get("modifiedTime"),
+                }
+        return None
+
     def download_text_file(self, file_id: str, dest_path: Path) -> str:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        self._run_gdrive(["readonly", "download", file_id, "--out", str(dest_path)])
+        if self._api_client is not None:
+            self._api_client.download_file(file_id, dest_path)
+        else:
+            self._run_gdrive(["readonly", "download", file_id, "--out", str(dest_path)])
         return dest_path.read_text(encoding="utf-8")
 
     def read_index_general(self, work_dir: Path) -> tuple[Optional[str], List[IndexVideoRow], str]:
@@ -167,8 +194,17 @@ class DriveSync:
         if not video_id:
             raise FileNotFoundError(f"No se encontró '{archivo}' en Drive ({fecha}/).")
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        self._run_gdrive(["readonly", "download", video_id, "--out", str(dest_path)])
+        if self._api_client is not None:
+            self._api_client.download_file(video_id, dest_path)
+        else:
+            self._run_gdrive(["readonly", "download", video_id, "--out", str(dest_path)])
         return dest_path
+
+    def _update_csv_file(self, file_id: str, local_path: Path) -> None:
+        if self._api_client is not None:
+            self._api_client.update_text_file(file_id, local_path, mime_type="text/csv")
+        else:
+            self._run_gdrive(["mutate", "update", file_id, str(local_path)])
 
     def mark_video_analyzed(self, fecha: str, archivo: str, work_dir: Path, status: str = "SI") -> None:
         # 1. Actualizar indice_general.csv
@@ -177,7 +213,7 @@ class DriveSync:
             updated_main = update_csv_analizado_ia(main_raw, archivo, status)
             main_path = work_dir / "indice_general_updated.csv"
             main_path.write_text(updated_main, encoding="utf-8")
-            self._run_gdrive(["mutate", "update", main_id, str(main_path)])
+            self._update_csv_file(main_id, main_path)
 
         # 2. Actualizar YYYY-MM-DD/indice_YYYY-MM-DD.csv
         day_folder_id = self.find_child_id(self.root_folder_id, fecha)
@@ -190,4 +226,4 @@ class DriveSync:
                 updated_day = update_csv_analizado_ia(day_raw, archivo, status)
                 day_path_up = work_dir / f"indice_{fecha}_updated.csv"
                 day_path_up.write_text(updated_day, encoding="utf-8")
-                self._run_gdrive(["mutate", "update", day_csv_id, str(day_path_up)])
+                self._update_csv_file(day_csv_id, day_path_up)
