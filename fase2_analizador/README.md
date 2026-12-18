@@ -5,7 +5,9 @@ Módulo en Python diseñado para ejecutarse en la nube o en otra PC (sin consumi
 ## Requisitos
 - Python 3.10+
 - `av` (PyAV con `libx264`, `aac`, `libmp3lame`) y `Pillow` (`PIL`)
-- CLIs autenticados en `PATH`: `gdrive` y `gsheets`
+- Acceso a Google Drive y Google Sheets (dos opciones):
+  - **Backend oficial `google_api` vía Service Account** *(recomendado para OCI ARM / Linux)*: instala `pip install -r fase2_analizador/requirements.txt` y configura el archivo JSON de credenciales de Service Account.
+  - **CLIs autenticados en `PATH` (`cli`)**: `gdrive` y `gsheets`.
 - Variables de entorno de Gemini API (`generativelanguage.googleapis.com/v1beta/openai/`):
   - `GEMINI_FREE_API_KEY`: clave principal (ej. Free Tier de Google AI Studio).
   - `GEMINI_PAID_KEY_V2` *(opcional, respaldo automático)*: clave Paid Tier para fallback automático ante `429`/`503` usando **Flex (-50 %)** o **Batch (-50 %)**.
@@ -23,8 +25,9 @@ Módulo en Python diseñado para ejecutarse en la nube o en otra PC (sin consumi
    - `visualBatchSize`: `4` y `visualBatchSeparatorSec`: `1.0` (agrupa hasta 4 clips visuales por llamada separados por tarjetas `CLIP V1..V4`).
    - `groupHours`: `2.0` y `maxGroupActiveMin`: `30.0` (agrupa videos consecutivos de hasta 2 h sin pasar de 30 min activos por llamada).
    - `serviceTier`: `"standard"` | `"flex"` | `"batch"`, `paidServiceTier`: `"flex"`, `freeCooldownSec`: `150`, `freeRpmMaxRetries`: `2`, `freeRpmMaxWaitSec`: `60` (Circuit Breaker en RAM `Free -> Paid Flex`: espera `429` RPM cortos `< 60 s`, salta directo a Paid con cooldown de `2.5 min` ante `503`/`504`, y recuerda en RAM si `RPD` diario se agotó en la corrida).
+   - **Backend dual y automatización continua (`--watch` / `--run-cycle`):** `googleBackend` (`"auto"` | `"google_api"` | `"cli"`), `googleCredentialsFile`, `operationalCutoffTime` (`"23:00"`), `slaRescueStart` (`"03:20"`), `slaDeadline` (`"03:45"`), `pollIntervalSec` (`900`), `maxWaitBeforeFlushMin` (`150`), `freeMinIntervalSec` (`60`), `minFileAgeSec` (`120`), `maxFileRetries` (`3`), `logsDir` (`"logs"`).
 4. Variables de entorno opcionales para sobreescribir config:
-   - `FASE2_DRIVE_FOLDER_ID`, `FASE2_SPREADSHEET_ID`, `FASE2_GEMINI_MODEL`, `FASE2_THINKING_LEVEL`, `FASE2_SERVICE_TIER`.
+   - `FASE2_DRIVE_FOLDER_ID`, `FASE2_SPREADSHEET_ID`, `FASE2_GEMINI_MODEL`, `FASE2_THINKING_LEVEL`, `FASE2_SERVICE_TIER`, `FASE2_GOOGLE_BACKEND`, `FASE2_GOOGLE_CREDENTIALS_FILE`, `GOOGLE_APPLICATION_CREDENTIALS`.
 
 ## Uso rápido
 
@@ -50,6 +53,13 @@ python3 -m fase2_analizador --compare-fps --file caja_2026-12-15_06-30-01_a_07-0
 python3 -m fase2_analizador --service-tier flex --group-hours 2
 python3 -m fase2_analizador --service-tier batch --group-hours 2
 python3 -m fase2_analizador --batch-status <batch_id>
+
+# Orquestador automático (un ciclo controlado o servicio continuo 24/7 para systemd)
+python3 -m fase2_analizador --run-cycle
+python3 -m fase2_analizador --watch
+
+# Ejecutar suite de pruebas unitarias offline
+python3 -m unittest discover -s tests
 ```
 
 ## Cómo funciona el flujo híbrido optimizado
@@ -64,3 +74,11 @@ python3 -m fase2_analizador --batch-status <batch_id>
    - En modo `"video"` agrupa hasta `4` clips por llamada en lotes balanceados separados por pantallas `CLIP V1..V4` (`< 9.5 MB` adaptativo) con mapa de tiempos inverso.
 5. Enruta cada llamada mediante el **Circuit Breaker en RAM (`Free -> Paid Flex`)**: espera brevemente ante `429` RPM (`< 60 s`) para aprovechar el Free Tier, salta de inmediato a Paid Flex con cooldown (`150 s`) ante `503`/`504`, y si `Free` reporta límite diario `RPD` recuerda en RAM enviar todo el resto de la corrida directo a Paid Flex.
 6. Mapea cada evento verificado a su `archivo_origen`, `hora_exacta` y `minuto_video` reales, deduplica solapes, inserta en `Movimientos_Caja`, actualiza `Catalogo_Detectado`, `Resumen_Diario` y `Videos_Procesados`, y marca `analizado_ia = SI` en `indice_general.csv` e `indice_YYYY-MM-DD.csv` en Drive.
+
+## Modo automático (`--watch`)
+- **Concurrencia:** usa candado atómico `ProcessLock` (`<logsDir>/fase2_watch.lock`) y manejo limpio de `SIGTERM`/`SIGINT` para `systemd`.
+- **Dos carriles (`America/Lima`):** **Carril 1 (`HOY`, `< 23:00`)** tiene prioridad máxima con SLA `03:45` AM; **Carril 2 (`BACKLOG` / `>= 23:00`)** se drena solo cuando el Carril 1 está vacío y exclusivamente en `FREE`.
+- **Ventana dorada y rescate (`03:20–03:45`):** al cambiar la fecha en `America/Los_Angeles`, reinicia el estado `RPD` en RAM y vacía lo pendiente en `FREE`; si aún queda Carril 1 pendiente entre `03:20` y `03:45`, habilita rescate `FREE -> PAID_FLEX`.
+- **Pacing `60 s`:** aplica espaciado inicio-a-inicio de `60 s` (`freeMinIntervalSec`) solo en llamadas `FREE` (desactivado en `PAID_FLEX`).
+- **Defensa en 3 capas:** (1) elegibilidad estricta en CSV + `Videos_Procesados`, (2) existencia, tamaño y antigüedad `>= 120 s` en Drive, y (3) apertura con PyAV (`duracion > 0`) con hasta `maxFileRetries: 3` antes de marcar `ERROR_ARCHIVO`.
+- **Telemetría:** registra eventos diarios en `<logsDir>/quota_stats_YYYY-MM-DD.jsonl`.
