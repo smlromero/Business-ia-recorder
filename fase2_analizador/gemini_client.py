@@ -493,7 +493,7 @@ def _call_chat_completions(
 
     url = f"{OPENAI_BASE_URL}/chat/completions"
     backoffs_429 = [20, 40, 65, 65]
-    backoffs_5xx = [5, 12, 25, 45]
+    backoffs_5xx = [35, 70, 105]
     last_exc: Optional[Exception] = None
 
     for route_idx, (r_key, r_src, r_tier, r_model, r_timeout) in enumerate(routes):
@@ -652,6 +652,8 @@ def _call_chat_completions(
                     telemetry.log_event(key_type, "ERROR", str(exc)[:200])
                 break
 
+    if isinstance(last_exc, GeminiClientError):
+        raise last_exc
     raise GeminiClientError(str(last_exc or "Error desconocido en chat/completions"))
 
 

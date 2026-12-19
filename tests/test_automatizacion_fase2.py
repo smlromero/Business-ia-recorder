@@ -325,9 +325,9 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
                 clear=False,
             ), patch(
                 "fase2_analizador.gemini_client._http_json", side_effect=fake_http_json
-            ), patch("fase2_analizador.gemini_client.time.sleep"):
+            ), patch("fase2_analizador.gemini_client.time.sleep") as mock_sleep:
                 client = GeminiClient(allow_paid_fallback=False)
-                with self.assertRaises(GeminiClientError):
+                with self.assertRaises(GeminiClientError) as ctx:
                     client.analyze_audio_group(
                         audio_path=audio,
                         audio_format="mp3",
@@ -335,8 +335,63 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
                         user_prompt="usr",
                         response_schema={"type": "object", "properties": {}},
                     )
+                self.assertEqual(ctx.exception.status_code, 503)
+                self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [35.0, 70.0, 105.0])
+                self.assertEqual(len(called_keys), 4)
                 self.assertTrue(all(k == "free-key-1" for k in called_keys))
                 self.assertNotIn("paid-key-2", called_keys)
+
+    def test_group_503_long_retries_recover_and_skip_in_rescue_window(self) -> None:
+        from zoneinfo import ZoneInfo
+        from fase2_analizador.analyzer import _execute_group_with_503_retries
+
+        tz_lima = ZoneInfo("America/Lima")
+
+        # (a) Fuera de ventana crítica (14:00): espera 240s y 480s, y al 3er intento recupera
+        attempts = {"n": 0}
+        def flaky_group():
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise GeminiClientError("HTTP 503", status_code=503, body="Service Unavailable")
+            return ["ok"]
+
+        class FixedDayDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 19, 14, 0, 0, tzinfo=tz)
+
+        with patch("fase2_analizador.analyzer.datetime", FixedDayDT), patch(
+            "fase2_analizador.analyzer.time.sleep"
+        ) as mock_sleep:
+            res = _execute_group_with_503_retries(flaky_group, "grupo 1/1", tz_lima, "03:20", "03:45")
+        self.assertEqual(res, ["ok"])
+        self.assertEqual(attempts["n"], 3)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [240, 480])
+
+        # (b) Si persiste tras 2 pausas largas, relanza GeminiClientError(503) para cierre limpio del ciclo
+        def always_503():
+            raise GeminiClientError("HTTP 503", status_code=503, body="Service Unavailable")
+
+        with patch("fase2_analizador.analyzer.datetime", FixedDayDT), patch(
+            "fase2_analizador.analyzer.time.sleep"
+        ) as mock_sleep:
+            with self.assertRaises(GeminiClientError) as ctx:
+                _execute_group_with_503_retries(always_503, "grupo 1/1", tz_lima, "03:20", "03:45")
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [240, 480])
+
+        # (c) Dentro de ventana crítica 03:20-03:45 (03:25): omite pausas largas sin dormir
+        class FixedRescueDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 19, 3, 25, 0, tzinfo=tz)
+
+        with patch("fase2_analizador.analyzer.datetime", FixedRescueDT), patch(
+            "fase2_analizador.analyzer.time.sleep"
+        ) as mock_sleep:
+            with self.assertRaises(GeminiClientError):
+                _execute_group_with_503_retries(always_503, "grupo 1/1", tz_lima, "03:20", "03:45")
+        mock_sleep.assert_not_called()
 
 
 class TestDefenseLayersAndLock(unittest.TestCase):

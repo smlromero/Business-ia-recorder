@@ -12,7 +12,7 @@ import shutil
 import signal
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from .config import AnalyzerConfig, load_config
@@ -69,6 +69,7 @@ from .sheets_store import SheetsStore
 from .orchestrator import (
     LockAcquisitionError,
     ProcessLock,
+    SchedulePhase,
     evaluate_schedule_phase,
     get_operational_date,
     get_pacific_quota_day,
@@ -1158,6 +1159,60 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+LONG_RETRY_503_DELAYS_SEC: Tuple[int, ...] = (240, 480)
+
+
+def _is_transient_503_504(exc: GeminiClientError) -> bool:
+    """Identifica indisponibilidad temporal HTTP 503/504 de Gemini."""
+    if exc.status_code in (503, 504):
+        return True
+    msg = str(exc)
+    return "HTTP 503" in msg or "HTTP 504" in msg
+
+
+def _execute_group_with_503_retries(
+    run_fn: Callable[[], Any],
+    group_label: str,
+    tz_lima: ZoneInfo,
+    sla_rescue_start: str,
+    sla_deadline: str,
+    long_delays_sec: Tuple[int, ...] = LONG_RETRY_503_DELAYS_SEC,
+) -> Any:
+    """Ejecuta un grupo con hasta 2 pausas largas ante 503/504 conservando /tmp/, omitiéndolas en 03:20-03:45."""
+    attempt = 0
+    while True:
+        try:
+            return run_fn()
+        except GeminiClientError as exc:
+            if not _is_transient_503_504(exc):
+                raise
+            cur_phase = evaluate_schedule_phase(
+                datetime.now(tz_lima),
+                sla_rescue_start=sla_rescue_start,
+                sla_deadline=sla_deadline,
+            )
+            if cur_phase == SchedulePhase.RESCUE_PAID_FLEX:
+                print(
+                    f"  [Orquestador] HTTP {exc.status_code or '503/504'} en {group_label} "
+                    f"durante ventana crítica ({sla_rescue_start}-{sla_deadline}): "
+                    f"omitiendo pausas largas para cerrar ciclo limpio."
+                )
+                raise
+            if attempt >= len(long_delays_sec):
+                print(
+                    f"  [Orquestador] HTTP {exc.status_code or '503/504'} persistente en {group_label} "
+                    f"tras {len(long_delays_sec)} pausa(s) larga(s): cerrando ciclo limpio."
+                )
+                raise
+            wait_s = int(long_delays_sec[attempt])
+            attempt += 1
+            print(
+                f"  [Orquestador] HTTP {exc.status_code or '503/504'} en {group_label}: "
+                f"pausa larga {attempt}/{len(long_delays_sec)} de {wait_s}s conservando archivos en /tmp/..."
+            )
+            time.sleep(wait_s)
+
+
 def _run_orchestrated_cycle(
     cfg: AnalyzerConfig,
     gemini_client: GeminiClient,
@@ -1292,7 +1347,15 @@ def _run_orchestrated_cycle(
                         if pv.duration_sec <= 0:
                             _record_empty_video(pv, cfg, drive, sheets)
                         elif cfg.pipeline_mode == "video" or pv.audio.status != "OK":
-                            catalog = _process_video_direct_clips(pv, cfg, drive, sheets, catalog)
+                            catalog = _execute_group_with_503_retries(
+                                run_fn=lambda _pv=pv, _cat=catalog: _process_video_direct_clips(
+                                    _pv, cfg, drive, sheets, _cat
+                                ),
+                                group_label=f"video directo {pv.row.archivo}",
+                                tz_lima=tz_lima,
+                                sla_rescue_start=sla_rescue_start,
+                                sla_deadline=sla_deadline,
+                            )
                         else:
                             hybrid_ready.append(pv)
 
@@ -1303,18 +1366,32 @@ def _run_orchestrated_cycle(
                             max_active_min=cfg.max_group_active_min,
                         )
                         for g_idx, grp in enumerate(groups, 1):
-                            catalog = _process_hybrid_group(
-                                group=grp,
-                                group_idx=g_idx,
-                                cfg=cfg,
-                                drive=drive,
-                                sheets=sheets,
-                                catalog=catalog,
-                                work_dir=work_dir,
-                                gemini_client=gemini_client,
+                            catalog = _execute_group_with_503_retries(
+                                run_fn=lambda _grp=grp, _idx=g_idx, _cat=catalog: _process_hybrid_group(
+                                    group=_grp,
+                                    group_idx=_idx,
+                                    cfg=cfg,
+                                    drive=drive,
+                                    sheets=sheets,
+                                    catalog=_cat,
+                                    work_dir=work_dir,
+                                    gemini_client=gemini_client,
+                                ),
+                                group_label=f"grupo {g_idx}/{len(groups)}",
+                                tz_lima=tz_lima,
+                                sla_rescue_start=sla_rescue_start,
+                                sla_deadline=sla_deadline,
                             )
                 except FreeQuotaExhaustedError as exc:
                     print(f"  [Orquestador] Cuota Free RPD agotada en este ciclo: {exc}")
+                except GeminiClientError as exc:
+                    if _is_transient_503_504(exc):
+                        print(
+                            f"  [Orquestador] Ciclo cerrado limpiamente tras indisponibilidad temporal ({exc}). "
+                            f"Se reintentará en el próximo ciclo."
+                        )
+                    else:
+                        raise
                 return 0, pacific_day
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
