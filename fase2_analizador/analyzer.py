@@ -1,4 +1,4 @@
-"""Orquestador CLI de la Fase 2: ROI, filtro movimiento/audio, flujo híbrido 2 pasos, Gemini 4, Sheets y Drive."""
+"""Orquestador CLI de la Fase 2: audio-first continuo, triaje híbrido 2 pasos, Gemini 4, Sheets y Drive."""
 
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ from .gemini_client import (
     write_batch_jsonl,
 )
 from .motion_filter import (
-    ActiveWindow,
     AudioReport,
     AudioSegmentMap,
     VisualBatchSegmentMap,
@@ -43,7 +42,7 @@ from .motion_filter import (
     compress_clip_for_api,
     concat_second_to_orig_second,
     cut_clip,
-    detect_active_windows,
+    get_video_duration_sec,
     extract_concat_audio,
     extract_keyframes,
     inspect_audio,
@@ -87,7 +86,6 @@ class PreparedVideo:
     video_dir: Path
     video_path: Path
     audio: AudioReport
-    windows: List[ActiveWindow]
     duration_sec: float
     actual_dur_min: float
     active_minutes: float
@@ -207,26 +205,20 @@ def _prepare_video(
         print(f"  Usando video local: {video_path}")
 
     audio: AudioReport = inspect_audio(video_path)
-    windows, duration_sec = detect_active_windows(video_path, cfg)
-    active_minutes = round(sum(w.end_sec - w.start_sec for w in windows) / 60.0, 2)
+    duration_sec = get_video_duration_sec(video_path)
     actual_dur_min = round(duration_sec / 60.0, 2) if duration_sec > 0 else row.duracion_min
+    active_minutes = actual_dur_min
 
-    roi_tag = f" | ROI={cfg.roi_box}" if cfg.roi_box else ""
     print(
-        f"  Audio: {audio.status} (max_abs={audio.max_abs}, peak={audio.peak_dbfs} dBFS){roi_tag} | "
-        f"Ventanas activas: {len(windows)} ({active_minutes:.2f} min de {actual_dur_min:.2f} min)"
+        f"  Audio: {audio.status} (max_abs={audio.max_abs}, peak={audio.peak_dbfs} dBFS) | "
+        f"Duración continua: {actual_dur_min:.2f} min"
     )
-    for idx, w in enumerate(windows, 1):
-        m1, s1 = divmod(int(round(w.start_sec)), 60)
-        m2, s2 = divmod(int(round(w.end_sec)), 60)
-        print(f"    - Ventana {idx}: {m1:02d}:{s1:02d} -> {m2:02d}:{s2:02d} (hits={w.hits}, peak_rms={w.peak_rms:.2f})")
 
     return PreparedVideo(
         row=row,
         video_dir=video_dir,
         video_path=video_path,
         audio=audio,
-        windows=windows,
         duration_sec=duration_sec,
         actual_dur_min=actual_dur_min,
         active_minutes=active_minutes,
@@ -324,7 +316,15 @@ def _process_video_direct_clips(
     force_fps_encode = abs(float(cfg.video_fps) - 1.0) > 1e-3
     last_model_label = f"{cfg.gemini_model} ({cfg.reasoning_effort}/video-{cfg.video_fps}fps)"
 
-    for idx, win in enumerate(pv.windows, 1):
+    from types import SimpleNamespace
+    direct_clips = []
+    cur_t = 0.0
+    while cur_t < pv.duration_sec:
+        end_t = min(pv.duration_sec, cur_t + 300.0)
+        direct_clips.append(SimpleNamespace(start_sec=cur_t, end_sec=end_t))
+        cur_t = end_t
+
+    for idx, win in enumerate(direct_clips, 1):
         raw_clip_path = pv.video_dir / f"clip_{idx:02d}_{int(win.start_sec)}s_{int(win.end_sec)}s.mp4"
         cut_clip(pv.video_path, raw_clip_path, win.start_sec, win.end_sec, include_audio=has_real_audio)
         compact_path = pv.video_dir / f"clip_{idx:02d}_{int(win.start_sec)}s_{int(win.end_sec)}s_api.mp4"
@@ -348,7 +348,7 @@ def _process_video_direct_clips(
             currency_symbol=cfg.currency_symbol,
         )
         print(
-            f"  Analizando clip {idx}/{len(pv.windows)} ({send_mb:.2f} MB @ {cfg.video_fps}fps) "
+            f"  Analizando clip {idx}/{len(direct_clips)} ({send_mb:.2f} MB @ {cfg.video_fps}fps) "
             f"con {cfg.gemini_model} (thinking={cfg.reasoning_effort})..."
         )
         res: GeminiCallResult = analyze_video_clip(
@@ -456,7 +456,6 @@ def compute_surgical_clip_bounds(
     orig_ini: float,
     orig_fin: float,
     video_duration_sec: float = 0.0,
-    is_silent_roi: bool = False,
 ) -> Tuple[float, float]:
     """Calcula `[v_start, v_end]` para el clip quirúrgico del Paso 2 agregando +20 s al final."""
     max_end = (
@@ -464,15 +463,10 @@ def compute_surgical_clip_bounds(
         if video_duration_sec > 0
         else (seg.orig_end_sec + 20.0)
     )
-    if is_silent_roi:
-        seg_dur = max(0.0, seg.orig_end_sec - seg.orig_start_sec)
-        v_start = max(0.0, seg.orig_start_sec + min(10.0, max(0.0, (seg_dur - 35.0) / 2.0)))
+    v_start = max(0.0, max(seg.orig_start_sec, orig_ini - 4.0))
+    v_end = min(max_end, max(orig_ini + 36.0, orig_fin + 26.0))
+    if (v_end - v_start) > 55.0:
         v_end = min(max_end, v_start + 55.0)
-    else:
-        v_start = max(0.0, max(seg.orig_start_sec, orig_ini - 4.0))
-        v_end = min(max_end, max(orig_ini + 36.0, orig_fin + 26.0))
-        if (v_end - v_start) > 55.0:
-            v_end = min(max_end, v_start + 55.0)
     if v_end <= v_start:
         fallback_cap = video_duration_sec if video_duration_sec > 0 else (v_start + 20.0)
         v_end = min(fallback_cap, v_start + 20.0)
@@ -481,8 +475,8 @@ def compute_surgical_clip_bounds(
 
 def partition_visual_targets(
     targets: List[Tuple[AudioSegmentMap, float, float, Optional[Dict[str, Any]]]],
-    max_batch_size: int = 4,
-    max_batch_duration_sec: float = 220.0,
+    max_batch_size: int = 10,
+    max_batch_duration_sec: float = 360.0,
 ) -> List[List[Tuple[AudioSegmentMap, float, float, Optional[Dict[str, Any]]]]]:
     """Reparte clips quirúrgicos de Paso 2 en lotes balanceados y acotados por duración total."""
     n = len(targets)
@@ -541,29 +535,29 @@ def _process_hybrid_group(
     segments: List[AudioSegmentMap] = []
     seg_counter = 0
     for pv in group:
-        for win in pv.windows:
-            seg_counter += 1
-            segments.append(
-                AudioSegmentMap(
-                    segment_id=f"S{seg_counter}",
-                    segment_index=seg_counter,
-                    archivo=pv.row.archivo,
-                    fecha=pv.row.fecha,
-                    hora_inicio_bloque=pv.row.hora_inicio,
-                    video_path=pv.video_path,
-                    orig_start_sec=win.start_sec,
-                    orig_end_sec=win.end_sec,
-                    audio_status=pv.audio.status,
-                    window_hits=win.hits,
-                    peak_rms=win.peak_rms,
-                )
+        if pv.duration_sec <= 0:
+            continue
+        seg_counter += 1
+        segments.append(
+            AudioSegmentMap(
+                segment_id=f"S{seg_counter}",
+                segment_index=seg_counter,
+                archivo=pv.row.archivo,
+                fecha=pv.row.fecha,
+                hora_inicio_bloque=pv.row.hora_inicio,
+                video_path=pv.video_path,
+                orig_start_sec=0.0,
+                orig_end_sec=pv.duration_sec,
+                audio_status=pv.audio.status,
             )
+        )
 
     audio_path, segments = extract_concat_audio(
         segments,
         group_dir / f"grupo_{group_idx:02d}_audio.mp3",
         gap_sec=1.0,
         audio_format="mp3",
+        bitrate=cfg.audio_bitrate_bps,
     )
     total_audio_sec = segments[-1].concat_end_sec if segments else 0.0
     audio_mb = audio_path.stat().st_size / (1024 * 1024)
@@ -647,6 +641,8 @@ def _process_hybrid_group(
             confirmed["hora_reloj_camara"] = ""
             confirmed["_abs_start_sec"] = orig_ini
             confirmed["_abs_end_sec"] = max(orig_ini, orig_fin)
+            prev_notas = str(confirmed.get("notas") or "").strip()
+            confirmed["notas"] = f"[AUDIO_DIRECTO] {prev_notas}".strip() if prev_notas else "[AUDIO_DIRECTO]"
             confirmed["_source"] = "audio"
             events_by_file[seg.archivo].append(confirmed)
         else:
@@ -655,43 +651,10 @@ def _process_hybrid_group(
                 orig_ini,
                 orig_fin,
                 video_duration_sec=pv_by_file[seg.archivo].duration_sec,
-                is_silent_roi=False,
             )
             visual_targets.append((seg, v_start, v_end, ev))
 
-    # Revisar también ventanas ROI sostenidas donde Paso 1 de audio no detectó eventos (ventas silenciosas)
-    for seg in segments:
-        seg_dur = seg.orig_end_sec - seg.orig_start_sec
-        if (
-            seg.segment_id not in segments_with_audio_events
-            and seg_dur >= 40.0
-            and seg.window_hits >= 15
-            and seg.peak_rms >= 35.0
-        ):
-            v_start, v_end = compute_surgical_clip_bounds(
-                seg,
-                seg.orig_start_sec,
-                seg.orig_end_sec,
-                video_duration_sec=pv_by_file[seg.archivo].duration_sec,
-                is_silent_roi=True,
-            )
-            visual_targets.append((seg, v_start, v_end, None))
-
     visual_targets = _coalesce_visual_targets(visual_targets)
-    # Limitar verificaciones silenciosas (hyp is None) a máximo 3 por archivo priorizando hits * peak_rms
-    silent_by_file: Dict[str, List[Tuple[float, int]]] = {}
-    for t_idx, (t_seg, _, _, t_hyp) in enumerate(visual_targets):
-        if t_hyp is None:
-            score = float(t_seg.window_hits) * float(t_seg.peak_rms)
-            silent_by_file.setdefault(t_seg.archivo, []).append((score, t_idx))
-    kept_silent_indices: set[int] = set()
-    for scored_list in silent_by_file.values():
-        scored_list.sort(key=lambda item: (-item[0], item[1]))
-        for _, t_idx in scored_list[:3]:
-            kept_silent_indices.add(t_idx)
-    visual_targets = [
-        t for t_idx, t in enumerate(visual_targets) if t[3] is not None or t_idx in kept_silent_indices
-    ]
 
     def _run_single_visual_target(
         vis_dir: Path,
@@ -782,7 +745,7 @@ def _process_hybrid_group(
 
         _accumulate_usage(stats, res2)
         vis_events = res2.data.get("eventos", []) or []
-        label_src = hyp.get("producto") if hyp else "silencio-ROI"
+        label_src = hyp.get("producto") if hyp else "verificacion-visual"
         print(
             f"    - Check {idx_label} ({seg.segment_id}, {label_src}): "
             f"-> {len(vis_events)} evento(s) | {res2.latency_sec:.1f}s "
@@ -804,7 +767,11 @@ def _process_hybrid_group(
     num_visual_calls = 0
     used_visual_batch = False
     if cfg.visual_confirm_mode == "video" and cfg.visual_batch_size > 1 and len(visual_targets) >= 2:
-        batches = partition_visual_targets(visual_targets, max_batch_size=cfg.visual_batch_size)
+        batches = partition_visual_targets(
+            visual_targets,
+            max_batch_size=cfg.visual_batch_size,
+            max_batch_duration_sec=cfg.visual_batch_max_duration_sec,
+        )
         print(
             f"  [Paso 2 - Visual] {len(visual_targets)} verificación(es) quirúrgica(s) "
             f"agrupadas en {len(batches)} lote(s) de hasta {cfg.visual_batch_size} clips (video)..."
@@ -981,25 +948,24 @@ def _prepare_batch_jsonl_for_groups(
         segments: List[AudioSegmentMap] = []
         s_cnt = 0
         for pv in group:
-            for w in pv.windows:
-                s_cnt += 1
-                segments.append(
-                    AudioSegmentMap(
-                        segment_id=f"S{s_cnt}",
-                        segment_index=s_cnt,
-                        archivo=pv.row.archivo,
-                        fecha=pv.row.fecha,
-                        hora_inicio_bloque=pv.row.hora_inicio,
-                        video_path=pv.video_path,
-                        orig_start_sec=w.start_sec,
-                        orig_end_sec=w.end_sec,
-                        audio_status=pv.audio.status,
-                        window_hits=w.hits,
-                        peak_rms=w.peak_rms,
-                    )
+            if pv.duration_sec <= 0:
+                continue
+            s_cnt += 1
+            segments.append(
+                AudioSegmentMap(
+                    segment_id=f"S{s_cnt}",
+                    segment_index=s_cnt,
+                    archivo=pv.row.archivo,
+                    fecha=pv.row.fecha,
+                    hora_inicio_bloque=pv.row.hora_inicio,
+                    video_path=pv.video_path,
+                    orig_start_sec=0.0,
+                    orig_end_sec=pv.duration_sec,
+                    audio_status=pv.audio.status,
                 )
+            )
         audio_path, segments = extract_concat_audio(
-            segments, g_dir / f"grupo_{g_idx:02d}.mp3", gap_sec=1.0, audio_format="mp3"
+            segments, g_dir / f"grupo_{g_idx:02d}.mp3", gap_sec=1.0, audio_format="mp3", bitrate=cfg.audio_bitrate_bps
         )
         total_audio_sec = segments[-1].concat_end_sec if segments else 0.0
         u_prompt = build_audio_group_user_prompt(segments, total_audio_sec)
@@ -1044,13 +1010,12 @@ def _run_compare_fps(
     catalog: List[Dict[str, str]],
 ) -> int:
     """Ejecuta una prueba comparativa controlada 1.0 FPS vs 0.5 FPS sobre una ventana real (sin escribir Sheets)."""
-    if not pv.windows:
-        print("El video seleccionado no tiene ventanas activas para comparar FPS.")
+    if pv.duration_sec <= 0:
+        print("El video seleccionado no tiene duración válida para comparar FPS.")
         return 0
 
-    best_win = max(pv.windows, key=lambda w: (w.hits, w.peak_rms))
-    s_t = best_win.start_sec
-    e_t = min(best_win.end_sec, s_t + 75.0)
+    s_t = 0.0
+    e_t = min(pv.duration_sec, 75.0)
     print(
         f"\n[Comparativa FPS] Video: {pv.row.archivo} | Ventana elegida: "
         f"{int(s_t//60):02d}:{int(s_t%60):02d} -> {int(e_t//60):02d}:{int(e_t%60):02d} ({e_t - s_t:.1f}s)"
@@ -1324,7 +1289,7 @@ def _run_orchestrated_cycle(
                 hybrid_ready: List[PreparedVideo] = []
                 try:
                     for pv in ready_pvs:
-                        if not pv.windows:
+                        if pv.duration_sec <= 0:
                             _record_empty_video(pv, cfg, drive, sheets)
                         elif cfg.pipeline_mode == "video" or pv.audio.status != "OK":
                             catalog = _process_video_direct_clips(pv, cfg, drive, sheets, catalog)
@@ -1529,7 +1494,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _run_compare_fps(prepared[0], cfg, catalog)
 
         if args.dry_run:
-            active_pvs = [pv for pv in prepared if pv.windows and pv.audio.status == "OK"]
+            active_pvs = [pv for pv in prepared if pv.duration_sec > 0 and pv.audio.status == "OK"]
             groups = group_prepared_videos(active_pvs, cfg.group_hours, cfg.max_group_active_min)
             print(f"\n[DRY-RUN] Paquetes híbridos propuestos: {len(groups)} grupo(s) (sin llamadas a Gemini ni cambios en Sheets/Drive).")
             for gi, grp in enumerate(groups, 1):
@@ -1542,7 +1507,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Separar videos sin movimiento, videos sin audio usable (`MUDO_CAMARA`), y videos con audio para flujo híbrido
         hybrid_ready: List[PreparedVideo] = []
         for pv in prepared:
-            if not pv.windows:
+            if pv.duration_sec <= 0:
                 _record_empty_video(pv, cfg, drive, sheets)
             elif cfg.pipeline_mode == "video" or pv.audio.status != "OK":
                 if pv.audio.status != "OK":
