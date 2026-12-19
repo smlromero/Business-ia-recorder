@@ -528,11 +528,15 @@ def _process_hybrid_group(
     sheets: SheetsStore,
     catalog: List[Dict[str, str]],
     work_dir: Path,
+    gemini_client: Optional[GeminiClient] = None,
 ) -> List[Dict[str, str]]:
     """Ejecuta el flujo híbrido en 2 pasos (Audio agrupado -> Verificación visual quirúrgica) sobre 1 paquete."""
     group_dir = work_dir / f"grupo_{group_idx:02d}"
     group_dir.mkdir(parents=True, exist_ok=True)
     breaker = get_free_circuit_breaker()
+    _audio_fn = gemini_client.analyze_audio_group if gemini_client is not None else analyze_audio_group
+    _video_fn = gemini_client.analyze_video_clip if gemini_client is not None else analyze_video_clip
+    _keyframes_fn = gemini_client.analyze_keyframes if gemini_client is not None else analyze_keyframes
 
     segments: List[AudioSegmentMap] = []
     seg_counter = 0
@@ -582,7 +586,7 @@ def _process_hybrid_group(
     }
 
     print(f"  [Paso 1 - Audio] Enviando a {cfg.gemini_model} (thinking={cfg.reasoning_effort}, tier={cfg.service_tier})...")
-    res1 = analyze_audio_group(
+    res1 = _audio_fn(
         audio_path=audio_path,
         audio_format="mp3",
         system_prompt=system_prompt,
@@ -718,7 +722,7 @@ def _process_hybrid_group(
                 orig_end_sec=v_end,
                 audio_hypothesis=hyp,
             )
-            res2 = analyze_video_clip(
+            res2 = _video_fn(
                 file_path=send_v,
                 prompt=u_prompt,
                 response_schema=OPENAI_RESPONSE_SCHEMA,
@@ -760,7 +764,7 @@ def _process_hybrid_group(
                 audio_hypothesis=hyp,
                 frame_timestamps=ts_labels,
             )
-            res2 = analyze_keyframes(
+            res2 = _keyframes_fn(
                 frame_paths=[p for _, p in kf_pairs],
                 system_prompt=system_prompt,
                 user_prompt=u_prompt,
@@ -851,7 +855,7 @@ def _process_hybrid_group(
             total_batch_sec = batch_segments[-1].batch_end_sec if batch_segments else 0.0
             batch_mb = batch_video_path.stat().st_size / (1024 * 1024)
             u_prompt = build_visual_batch_user_prompt(batch_segments, total_batch_sec)
-            res2 = analyze_video_clip(
+            res2 = _video_fn(
                 file_path=batch_video_path,
                 prompt=u_prompt,
                 response_schema=VISUAL_BATCH_RESPONSE_SCHEMA,
@@ -1342,6 +1346,7 @@ def _run_orchestrated_cycle(
                                 sheets=sheets,
                                 catalog=catalog,
                                 work_dir=work_dir,
+                                gemini_client=gemini_client,
                             )
                 except FreeQuotaExhaustedError as exc:
                     print(f"  [Orquestador] Cuota Free RPD agotada en este ciclo: {exc}")
