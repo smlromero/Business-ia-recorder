@@ -336,8 +336,8 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
                         response_schema={"type": "object", "properties": {}},
                     )
                 self.assertEqual(ctx.exception.status_code, 503)
-                self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [15.0, 35.0])
-                self.assertEqual(len(called_keys), 3)
+                self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [25.0])
+                self.assertEqual(len(called_keys), 2)
                 self.assertTrue(all(k == "free-key-1" for k in called_keys))
                 self.assertNotIn("paid-key-2", called_keys)
 
@@ -347,11 +347,11 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
 
         tz_lima = ZoneInfo("America/Lima")
 
-        # (a) Fuera de ventana crítica (14:00): espera 120s y 210s, y al 3er intento recupera
+        # (a) Fuera de ventana crítica (14:00): espera 180s, y al 2do intento recupera
         attempts = {"n": 0}
         def flaky_group():
             attempts["n"] += 1
-            if attempts["n"] <= 2:
+            if attempts["n"] <= 1:
                 raise GeminiClientError("HTTP 503", status_code=503, body="Service Unavailable")
             return ["ok"]
 
@@ -365,8 +365,8 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
         ) as mock_sleep:
             res = _execute_group_with_503_retries(flaky_group, "grupo 1/1", tz_lima, "03:20", "03:45")
         self.assertEqual(res, ["ok"])
-        self.assertEqual(attempts["n"], 3)
-        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [120, 210])
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [180])
 
         # (b) Si persiste tras 2 pausas largas, relanza GeminiClientError(503) para cierre limpio del ciclo
         def always_503():
@@ -378,7 +378,7 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
             with self.assertRaises(GeminiClientError) as ctx:
                 _execute_group_with_503_retries(always_503, "grupo 1/1", tz_lima, "03:20", "03:45")
         self.assertEqual(ctx.exception.status_code, 503)
-        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [120, 210])
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [180])
 
         # (c) Dentro de ventana crítica 03:20-03:45 (03:25): omite pausas largas sin dormir
         class FixedRescueDT(datetime):

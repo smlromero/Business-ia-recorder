@@ -460,40 +460,40 @@ def _call_chat_completions(
         assert primary_key is not None
         routes.append((primary_key, primary_src, "flex", model, 600))
         if allow_standard_fallback:
-            routes.append((primary_key, primary_src, "standard", model, 120))
+            routes.append((primary_key, primary_src, "standard", model, 300))
     else:
         if free_key is not None:
             if paid_key is not None:
                 eff_paid_tier = "flex" if paid_tier_clean == "flex" else "standard"
                 can_free, skip_reason = breaker.can_try_free()
                 if can_free:
-                    routes.append((free_key, "free", "standard", model, 120))
+                    routes.append((free_key, "free", "standard", model, 300))
                 else:
                     print(
                         f"    [Circuit Breaker] Omitiendo FREE ({skip_reason}); "
                         f"usando PAID ({eff_paid_tier})."
                     )
-                routes.append((paid_key, "paid", eff_paid_tier, model, 600 if eff_paid_tier == "flex" else 120))
+                routes.append((paid_key, "paid", eff_paid_tier, model, 600 if eff_paid_tier == "flex" else 300))
                 if eff_paid_tier == "flex" and allow_standard_fallback:
-                    routes.append((paid_key, "paid", "standard", model, 120))
+                    routes.append((paid_key, "paid", "standard", model, 300))
             else:
-                routes.append((free_key, "free", "standard", model, 120))
+                routes.append((free_key, "free", "standard", model, 300))
         elif paid_key is not None:
             eff_paid_tier = "flex" if paid_tier_clean == "flex" else "standard"
-            routes.append((paid_key, "paid", eff_paid_tier, model, 600 if eff_paid_tier == "flex" else 120))
+            routes.append((paid_key, "paid", eff_paid_tier, model, 600 if eff_paid_tier == "flex" else 300))
             if eff_paid_tier == "flex" and allow_standard_fallback:
-                routes.append((paid_key, "paid", "standard", model, 120))
+                routes.append((paid_key, "paid", "standard", model, 300))
 
     fb_model = (fallback_model or "").strip()
     if fb_model and fb_model != model:
         fb_key = routes[-1][0]
         fb_src = routes[-1][1]
         fb_tier = routes[-1][2]
-        routes.append((fb_key, fb_src, fb_tier, fb_model, 120))
+        routes.append((fb_key, fb_src, fb_tier, fb_model, 300))
 
     url = f"{OPENAI_BASE_URL}/chat/completions"
     backoffs_429 = [20, 40, 65, 65]
-    backoffs_5xx = [15, 35]
+    backoffs_5xx = [25]
     last_exc: Optional[Exception] = None
 
     for route_idx, (r_key, r_src, r_tier, r_model, r_timeout) in enumerate(routes):
@@ -567,7 +567,7 @@ def _call_chat_completions(
                             telemetry.log_event("FREE", "RPD_EXHAUSTED", hint or "límite diario RPD alcanzado")
                         ok_count = breaker.free_calls_succeeded
                         print(
-                            f"    [Cuota diaria agotada] {r_src.upper()}/{r_model}: "
+                            f"    [Cuota diaria agotada (HTTP 429)] {r_src.upper()}/{r_model}: "
                             f"{hint or 'límite diario RPD alcanzado'} "
                             f"(tras {ok_count} llamada(s) Free exitosas); omitiendo reintentos."
                         )
@@ -579,7 +579,7 @@ def _call_chat_completions(
                         if telemetry is not None:
                             telemetry.log_event("PAID_FLEX", "RPD_EXHAUSTED", hint or "límite diario RPD alcanzado")
                         print(
-                            f"    [Cuota diaria agotada] {r_src.upper()}/{r_model}: "
+                            f"    [Cuota diaria agotada (HTTP 429)] {r_src.upper()}/{r_model}: "
                             f"{hint or 'límite diario RPD alcanzado'}; omitiendo reintentos."
                         )
                     break

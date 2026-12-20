@@ -1159,7 +1159,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-LONG_RETRY_503_DELAYS_SEC: Tuple[int, ...] = (120, 210)
+LONG_RETRY_503_DELAYS_SEC: Tuple[int, ...] = (180,)
 
 
 def _is_transient_503_504(exc: GeminiClientError) -> bool:
