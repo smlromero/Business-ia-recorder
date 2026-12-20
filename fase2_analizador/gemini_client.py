@@ -52,6 +52,8 @@ class FreeTierCircuitBreaker:
     daily_exhausted: bool = False
     cooldown_until: float = 0.0
     last_reason: str = ""
+    model_daily_exhausted: Dict[str, str] = field(default_factory=dict)
+    model_cooldown_until: Dict[str, Tuple[float, str]] = field(default_factory=dict)
     free_calls_attempted: int = 0
     free_calls_succeeded: int = 0
     paid_calls_succeeded: int = 0
@@ -65,6 +67,8 @@ class FreeTierCircuitBreaker:
             self.daily_exhausted = False
             self.cooldown_until = 0.0
             self.last_reason = ""
+            self.model_daily_exhausted.clear()
+            self.model_cooldown_until.clear()
             self.free_calls_attempted = 0
             self.free_calls_succeeded = 0
             self.paid_calls_succeeded = 0
@@ -72,21 +76,58 @@ class FreeTierCircuitBreaker:
             self.free_503_fallbacks = 0
             self.free_rpd_exhausted_at_call = None
 
-    def can_try_free(self, now: Optional[float] = None) -> Tuple[bool, str]:
-        current = time.monotonic() if now is None else float(now)
+    def is_model_exhausted(self, model: str) -> bool:
+        m = (model or "").strip()
         with self._lock:
-            if self.daily_exhausted:
+            if m and m in self.model_daily_exhausted:
+                return True
+            return bool(self.daily_exhausted and not self.model_daily_exhausted)
+
+    def are_all_models_exhausted(self, models: Optional[List[str]] = None) -> bool:
+        clean = [str(m).strip() for m in (models or []) if str(m or "").strip()]
+        with self._lock:
+            if not clean:
+                return bool(self.daily_exhausted)
+            if self.daily_exhausted and not self.model_daily_exhausted:
+                return True
+            return all(m in self.model_daily_exhausted for m in clean)
+
+    def cooldown_remaining(self, model: Optional[str] = None, now: Optional[float] = None) -> float:
+        cur = time.monotonic() if now is None else float(now)
+        m = (model or "").strip()
+        with self._lock:
+            if m and m in self.model_cooldown_until:
+                return max(0.0, self.model_cooldown_until[m][0] - cur)
+            return max(0.0, self.cooldown_until - cur)
+
+    def can_try_free(self, now: Optional[float] = None, model: Optional[str] = None) -> Tuple[bool, str]:
+        cur = time.monotonic() if now is None else float(now)
+        m = (model or "").strip()
+        with self._lock:
+            if m and m in self.model_daily_exhausted:
+                return False, f"cuota diaria Free agotada para {m}"
+            if self.daily_exhausted and (not m or not self.model_daily_exhausted):
                 return False, "cuota diaria Free agotada en esta corrida"
-            if self.cooldown_until > current:
-                remaining = max(1.0, self.cooldown_until - current)
-                reason_suffix = f": {self.last_reason}" if self.last_reason else ""
-                return False, f"cooldown Free activo ({remaining:.0f}s restantes{reason_suffix})"
+            cd = self.model_cooldown_until.get(m) if m else None
+            until, rsn = cd if cd is not None else (self.cooldown_until, self.last_reason)
+            if until > cur:
+                rem = max(1.0, until - cur)
+                return False, f"cooldown Free activo ({rem:.0f}s restantes{': ' + rsn if rsn else ''})"
             return True, ""
 
-    def mark_daily_exhausted(self, reason: str = "") -> None:
+    def mark_daily_exhausted(
+        self,
+        reason: str = "",
+        model: Optional[str] = None,
+        mark_global: bool = True,
+    ) -> None:
+        m, r = (model or "").strip(), reason.strip()
         with self._lock:
-            self.daily_exhausted = True
-            self.last_reason = reason.strip()
+            if m:
+                self.model_daily_exhausted[m] = r
+            if mark_global or not m:
+                self.daily_exhausted = True
+            self.last_reason = r
             if self.free_rpd_exhausted_at_call is None:
                 self.free_rpd_exhausted_at_call = self.free_calls_succeeded
 
@@ -95,12 +136,18 @@ class FreeTierCircuitBreaker:
         cooldown_sec: float,
         reason: str = "",
         now: Optional[float] = None,
+        model: Optional[str] = None,
     ) -> None:
-        current = time.monotonic() if now is None else float(now)
+        until = (time.monotonic() if now is None else float(now)) + max(0.0, float(cooldown_sec))
+        m, r = (model or "").strip(), reason.strip()
         with self._lock:
-            self.cooldown_until = max(self.cooldown_until, current + max(0.0, float(cooldown_sec)))
-            if reason.strip():
-                self.last_reason = reason.strip()
+            if m:
+                pu, pr = self.model_cooldown_until.get(m, (0.0, ""))
+                self.model_cooldown_until[m] = (max(pu, until), r or pr)
+            else:
+                self.cooldown_until = max(self.cooldown_until, until)
+            if r:
+                self.last_reason = r
 
     def record_free_attempt(self) -> None:
         with self._lock:
@@ -431,8 +478,10 @@ def _call_chat_completions(
     allow_paid_fallback: bool = True,
     pacer: Optional[FreeTierPacer] = None,
     telemetry: Optional[QuotaTelemetryLogger] = None,
+    free_models: Optional[List[str]] = None,
+    paid_model: str = "",
 ) -> GeminiCallResult:
-    """Ejecuta `chat/completions` con reintentos, soporte Flex, Circuit Breaker RAM y fallback Free -> Paid."""
+    """Ejecuta `chat/completions` con rotaci?n Free por modelo, Circuit Breaker RAM y fallback Paid."""
     free_key, paid_key = resolve_api_keys(api_key)
     if not allow_paid_fallback:
         paid_key = None
@@ -445,51 +494,66 @@ def _call_chat_completions(
             "Falta GEMINI_FREE_API_KEY / GEMINI_PAID_KEY_V2 en variables de entorno."
         )
 
+    raw_free_models: List[str] = []
+    for fm in (free_models or [model]):
+        c = str(fm or "").strip()
+        if c and c not in raw_free_models:
+            raw_free_models.append(c)
+    if not raw_free_models:
+        raw_free_models = [model]
+    eff_paid_model = (paid_model or "").strip() or model
+
     breaker = _FREE_CIRCUIT_BREAKER
-    if not allow_paid_fallback and breaker.daily_exhausted:
-        raise FreeQuotaExhaustedError("Cuota diaria Free (RPD) agotada en esta corrida.")
+    if not allow_paid_fallback and breaker.are_all_models_exhausted(raw_free_models):
+        raise FreeQuotaExhaustedError(
+            f"Cuota diaria Free (RPD) agotada en esta corrida ({', '.join(raw_free_models)})."
+        )
 
     req_tier_clean = (service_tier or "standard").strip().lower()
     paid_tier_clean = (paid_service_tier or "flex").strip().lower()
+    eff_paid_tier = "flex" if paid_tier_clean == "flex" else "standard"
+    paid_to = 600 if eff_paid_tier == "flex" else 300
 
-    # Construir rutas ordenadas: (api_key, key_source, tier, model_name, timeout)
     routes: List[Tuple[str, str, str, str, int]] = []
     if req_tier_clean == "flex":
-        primary_key = paid_key or free_key
-        primary_src = "paid" if paid_key else "free"
-        assert primary_key is not None
-        routes.append((primary_key, primary_src, "flex", model, 600))
+        pk, ps = (paid_key, "paid") if paid_key else (free_key, "free")
+        pm = eff_paid_model if paid_key else raw_free_models[0]
+        assert pk is not None
+        routes.append((pk, ps, "flex", pm, 600))
         if allow_standard_fallback:
-            routes.append((primary_key, primary_src, "standard", model, 300))
+            routes.append((pk, ps, "standard", pm, 300))
     else:
         if free_key is not None:
-            if paid_key is not None:
-                eff_paid_tier = "flex" if paid_tier_clean == "flex" else "standard"
-                can_free, skip_reason = breaker.can_try_free()
-                if can_free:
-                    routes.append((free_key, "free", "standard", model, 300))
+            non_ex = [fm for fm in raw_free_models if not breaker.is_model_exhausted(fm)]
+            added_free = 0
+            for fm in non_ex:
+                ok, skip = breaker.can_try_free(model=fm)
+                if ok:
+                    routes.append((free_key, "free", "standard", fm, 300))
+                    added_free += 1
                 else:
-                    print(
-                        f"    [Circuit Breaker] Omitiendo FREE ({skip_reason}); "
-                        f"usando PAID ({eff_paid_tier})."
-                    )
-                routes.append((paid_key, "paid", eff_paid_tier, model, 600 if eff_paid_tier == "flex" else 300))
+                    print(f"    [Circuit Breaker] Omitiendo FREE/{fm} ({skip}).")
+            if paid_key is not None:
+                if added_free == 0:
+                    print(f"    [Circuit Breaker] Sin FREE disponible; usando PAID ({eff_paid_model}, {eff_paid_tier}).")
+                routes.append((paid_key, "paid", eff_paid_tier, eff_paid_model, paid_to))
                 if eff_paid_tier == "flex" and allow_standard_fallback:
-                    routes.append((paid_key, "paid", "standard", model, 300))
-            else:
-                routes.append((free_key, "free", "standard", model, 300))
+                    routes.append((paid_key, "paid", "standard", eff_paid_model, 300))
+            elif added_free == 0:
+                if not non_ex:
+                    raise FreeQuotaExhaustedError(
+                        f"Cuota diaria Free (RPD) agotada ({', '.join(raw_free_models)})."
+                    )
+                best_fm = min(non_ex, key=lambda fm: breaker.cooldown_remaining(model=fm))
+                routes.append((free_key, "free", "standard", best_fm, 300))
         elif paid_key is not None:
-            eff_paid_tier = "flex" if paid_tier_clean == "flex" else "standard"
-            routes.append((paid_key, "paid", eff_paid_tier, model, 600 if eff_paid_tier == "flex" else 300))
+            routes.append((paid_key, "paid", eff_paid_tier, eff_paid_model, paid_to))
             if eff_paid_tier == "flex" and allow_standard_fallback:
-                routes.append((paid_key, "paid", "standard", model, 300))
+                routes.append((paid_key, "paid", "standard", eff_paid_model, 300))
 
     fb_model = (fallback_model or "").strip()
-    if fb_model and fb_model != model:
-        fb_key = routes[-1][0]
-        fb_src = routes[-1][1]
-        fb_tier = routes[-1][2]
-        routes.append((fb_key, fb_src, fb_tier, fb_model, 300))
+    if fb_model and routes and all(rt[3] != fb_model for rt in routes):
+        routes.append((routes[-1][0], routes[-1][1], routes[-1][2], fb_model, 300))
 
     url = f"{OPENAI_BASE_URL}/chat/completions"
     backoffs_429 = [20, 40, 65, 65]
@@ -498,8 +562,9 @@ def _call_chat_completions(
 
     for route_idx, (r_key, r_src, r_tier, r_model, r_timeout) in enumerate(routes):
         if route_idx > 0:
-            print(f"    [Fallback API] Cambiando a clave {r_src.upper()} ({r_model}, tier={r_tier})...")
+            print(f"    [Fallback API] Cambiando a {r_src.upper()} ({r_model}, tier={r_tier})...")
         has_paid_fallback = any(rt[1] == "paid" for rt in routes[route_idx + 1 :])
+        has_next_free = any(rt[1] == "free" for rt in routes[route_idx + 1 :])
         use_strict = response_schema is not None
         attempt = 0
         while True:
@@ -546,12 +611,24 @@ def _call_chat_completions(
 
                 if r_src == "free" and exc.status_code in (503, 504):
                     if telemetry is not None:
-                        telemetry.log_event("FREE", "TRANSIENT_503", f"HTTP {exc.status_code}")
+                        telemetry.log_event("FREE", "TRANSIENT_503", f"HTTP {exc.status_code} ({r_model})")
+                    if has_next_free:
+                        breaker.mark_cooldown(
+                            free_cooldown_sec,
+                            reason=f"HTTP {exc.status_code} alta demanda",
+                            model=r_model,
+                        )
+                        print(
+                            f"    [Alta demanda Free] HTTP {exc.status_code} en {r_model} -> "
+                            f"rotando a siguiente modelo Free (cooldown {int(round(free_cooldown_sec))}s)."
+                        )
+                        break
                     if has_paid_fallback:
                         breaker.record_503_fallback()
                         breaker.mark_cooldown(
                             free_cooldown_sec,
                             reason=f"HTTP {exc.status_code} alta demanda",
+                            model=r_model,
                         )
                         print(
                             f"    [Alta demanda Free] HTTP {exc.status_code} -> salto directo a PAID "
@@ -562,35 +639,38 @@ def _call_chat_completions(
                 if exc.status_code == 429 and _is_daily_quota_error(exc.body):
                     hint = _extract_quota_hint(exc.body)
                     if r_src == "free":
-                        breaker.mark_daily_exhausted(reason=hint or "límite diario RPD alcanzado")
-                        if telemetry is not None:
-                            telemetry.log_event("FREE", "RPD_EXHAUSTED", hint or "límite diario RPD alcanzado")
-                        ok_count = breaker.free_calls_succeeded
-                        print(
-                            f"    [Cuota diaria agotada (HTTP 429)] {r_src.upper()}/{r_model}: "
-                            f"{hint or 'límite diario RPD alcanzado'} "
-                            f"(tras {ok_count} llamada(s) Free exitosas); omitiendo reintentos."
+                        breaker.mark_daily_exhausted(
+                            reason=hint or "l?mite diario RPD alcanzado",
+                            model=r_model,
+                            mark_global=(len(raw_free_models) <= 1),
                         )
-                        if not allow_paid_fallback:
+                        if telemetry is not None:
+                            telemetry.log_event("FREE", "RPD_EXHAUSTED", f"{r_model}: {hint or 'RPD agotado'}")
+                        print(
+                            f"    [Cuota diaria agotada (HTTP 429)] FREE/{r_model}: "
+                            f"{hint or 'l?mite diario RPD alcanzado'} "
+                            f"(tras {breaker.free_calls_succeeded} llamada(s) Free exitosas); omitiendo reintentos."
+                        )
+                        if has_next_free:
+                            print(f"    [Rotaci?n Free] {r_model} sin RPD -> pasando al siguiente modelo Free...")
+                            break
+                        if not allow_paid_fallback and breaker.are_all_models_exhausted(raw_free_models):
                             raise FreeQuotaExhaustedError(
-                                f"Cuota diaria Free (RPD) agotada: {hint or 'límite diario RPD alcanzado'}"
+                                f"Cuota diaria Free (RPD) agotada: {hint or 'l?mite diario RPD alcanzado'}"
                             ) from exc
                     else:
                         if telemetry is not None:
-                            telemetry.log_event("PAID_FLEX", "RPD_EXHAUSTED", hint or "límite diario RPD alcanzado")
+                            telemetry.log_event("PAID_FLEX", "RPD_EXHAUSTED", f"{r_model}: {hint or 'RPD agotado'}")
                         print(
-                            f"    [Cuota diaria agotada (HTTP 429)] {r_src.upper()}/{r_model}: "
-                            f"{hint or 'límite diario RPD alcanzado'}; omitiendo reintentos."
+                            f"    [Cuota diaria agotada (HTTP 429)] PAID/{r_model}: "
+                            f"{hint or 'l?mite diario RPD alcanzado'}; omitiendo reintentos."
                         )
                     break
 
                 if r_src == "free" and exc.status_code == 429:
                     if telemetry is not None:
-                        telemetry.log_event("FREE", "RPM_429", _extract_quota_hint(exc.body) or "HTTP 429")
-                    is_short_rpm, retry_s = _is_short_rpm_error(
-                        exc.body,
-                        max_wait_sec=free_rpm_max_wait_sec,
-                    )
+                        telemetry.log_event("FREE", "RPM_429", f"{r_model}: {_extract_quota_hint(exc.body) or 'HTTP 429'}")
+                    is_short_rpm, retry_s = _is_short_rpm_error(exc.body, max_wait_sec=free_rpm_max_wait_sec)
                     if is_short_rpm and attempt < free_rpm_max_retries:
                         wait_s = min(
                             float(free_rpm_max_wait_sec) + 3.0,
@@ -603,26 +683,18 @@ def _call_chat_completions(
                         breaker.record_rpm_wait()
                         print(
                             f"    [Free RPM {attempt + 1}/{free_rpm_max_retries}] "
-                            f"{r_src.upper()}/{r_tier} (429): esperando {wait_s:.0f}s para conservar Free...{hint_part}"
+                            f"FREE/{r_model} (429): esperando {wait_s:.0f}s...{hint_part}"
                         )
                         time.sleep(wait_s)
                         attempt += 1
                         continue
-                    if is_short_rpm and attempt >= free_rpm_max_retries and has_paid_fallback:
-                        breaker.mark_cooldown(
-                            free_cooldown_sec,
-                            reason="429 RPM persistente en Free",
-                        )
-                        print(
-                            f"    [Free RPM agotado] Reintentos RPM agotados en Free -> salto a PAID "
-                            f"y cooldown Free de {int(round(free_cooldown_sec))}s."
-                        )
+                    if is_short_rpm and attempt >= free_rpm_max_retries and (has_next_free or has_paid_fallback):
+                        breaker.mark_cooldown(free_cooldown_sec, reason="429 RPM persistente en Free", model=r_model)
+                        dest = "siguiente modelo Free" if has_next_free else "PAID"
+                        print(f"    [Free RPM agotado] {r_model} -> salto a {dest} (cooldown {int(round(free_cooldown_sec))}s).")
                         break
-                    if not is_short_rpm and has_paid_fallback:
-                        breaker.mark_cooldown(
-                            free_cooldown_sec,
-                            reason="HTTP 429 en Free",
-                        )
+                    if not is_short_rpm and (has_next_free or has_paid_fallback):
+                        breaker.mark_cooldown(free_cooldown_sec, reason="HTTP 429 en Free", model=r_model)
                         break
 
                 cur_backoffs = backoffs_429 if exc.status_code == 429 else backoffs_5xx
@@ -631,10 +703,7 @@ def _call_chat_completions(
                         retry_s = _parse_retry_delay_sec(exc.body)
                         wait_s = min(
                             90.0,
-                            max(
-                                float(cur_backoffs[attempt]),
-                                (retry_s + 3.0) if retry_s is not None else 0.0,
-                            ),
+                            max(float(cur_backoffs[attempt]), (retry_s + 3.0) if retry_s is not None else 0.0),
                         )
                         hint = _extract_quota_hint(exc.body)
                     else:
@@ -643,7 +712,7 @@ def _call_chat_completions(
                     hint_part = f" | {hint}" if hint else ""
                     print(
                         f"    [Reintento {attempt + 1}/{len(cur_backoffs)}] "
-                        f"{r_src.upper()}/{r_tier} ({exc.status_code or 'RED'}): esperando {wait_s:.0f}s...{hint_part}"
+                        f"{r_src.upper()}/{r_model} ({exc.status_code or 'RED'}): esperando {wait_s:.0f}s...{hint_part}"
                     )
                     time.sleep(wait_s)
                     attempt += 1
@@ -676,6 +745,8 @@ def analyze_video_clip(
     allow_paid_fallback: bool = True,
     pacer: Optional[FreeTierPacer] = None,
     telemetry: Optional[QuotaTelemetryLogger] = None,
+    free_models: Optional[List[str]] = None,
+    paid_model: str = "",
 ) -> Any:
     """Envía un clip MP4 inline (base64) a `/v1beta/openai/chat/completions`."""
     path = Path(file_path)
@@ -710,6 +781,8 @@ def analyze_video_clip(
         allow_paid_fallback=allow_paid_fallback,
         pacer=pacer,
         telemetry=telemetry,
+        free_models=free_models,
+        paid_model=paid_model,
     )
     return res if return_meta else res.data
 
@@ -733,6 +806,8 @@ def analyze_audio_group(
     allow_paid_fallback: bool = True,
     pacer: Optional[FreeTierPacer] = None,
     telemetry: Optional[QuotaTelemetryLogger] = None,
+    free_models: Optional[List[str]] = None,
+    paid_model: str = "",
 ) -> GeminiCallResult:
     """Envía un archivo MP3/WAV agrupado vía `input_audio` (Paso 1 híbrido)."""
     path = Path(audio_path)
@@ -762,6 +837,8 @@ def analyze_audio_group(
         allow_paid_fallback=allow_paid_fallback,
         pacer=pacer,
         telemetry=telemetry,
+        free_models=free_models,
+        paid_model=paid_model,
     )
 
 
@@ -783,6 +860,8 @@ def analyze_keyframes(
     allow_paid_fallback: bool = True,
     pacer: Optional[FreeTierPacer] = None,
     telemetry: Optional[QuotaTelemetryLogger] = None,
+    free_models: Optional[List[str]] = None,
+    paid_model: str = "",
 ) -> GeminiCallResult:
     """Envía una secuencia de fotogramas JPEG nítidos (Paso 2 visual quirúrgico)."""
     if not frame_paths:
@@ -819,6 +898,8 @@ def analyze_keyframes(
         allow_paid_fallback=allow_paid_fallback,
         pacer=pacer,
         telemetry=telemetry,
+        free_models=free_models,
+        paid_model=paid_model,
     )
 
 
@@ -835,8 +916,8 @@ class GeminiClient:
         self.pacer = pacer
         self.telemetry = telemetry
 
-    def is_free_rpd_exhausted(self) -> bool:
-        return bool(_FREE_CIRCUIT_BREAKER.daily_exhausted)
+    def is_free_rpd_exhausted(self, models: Optional[List[str]] = None) -> bool:
+        return _FREE_CIRCUIT_BREAKER.are_all_models_exhausted(models)
 
     def reset_rpd_state(self) -> None:
         reset_free_circuit_breaker()

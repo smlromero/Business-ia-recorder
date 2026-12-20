@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -18,6 +18,12 @@ class AnalyzerConfig:
     gemini_model: str = "gemini-4-hydrogen"
     reasoning_effort: str = "high"
     fallback_model: str = ""
+    audio_model: str = ""
+    visual_model: str = ""
+    audio_free_models: List[str] = field(default_factory=list)
+    visual_free_models: List[str] = field(default_factory=list)
+    paid_model: str = "gemini-3.8-flash"
+    force_free_only: bool = False
     service_tier: str = "standard"
     paid_service_tier: str = "flex"
     allow_standard_fallback: bool = False
@@ -32,7 +38,7 @@ class AnalyzerConfig:
     visual_batch_max_duration_sec: float = 360.0
     video_fps: float = 1.0
     group_hours: float = 2.0
-    max_group_active_min: float = 60.0
+    max_group_active_min: float = 65.0
     max_inline_clip_mb: float = 9.5
     audio_bitrate_bps: int = 16000
     currency_symbol: str = "S/"
@@ -60,6 +66,12 @@ _KEY_MAP = {
     "reasoningEffort": "reasoning_effort",
     "thinkingLevel": "reasoning_effort",
     "fallbackModel": "fallback_model",
+    "audioModel": "audio_model",
+    "visualModel": "visual_model",
+    "audioFreeModels": "audio_free_models",
+    "visualFreeModels": "visual_free_models",
+    "paidModel": "paid_model",
+    "forceFreeOnly": "force_free_only",
     "serviceTier": "service_tier",
     "paidServiceTier": "paid_service_tier",
     "allowStandardFallback": "allow_standard_fallback",
@@ -161,10 +173,39 @@ def load_config(
     if env_tier:
         cfg.service_tier = env_tier
 
+    for env_k, attr in (
+        ("FASE2_AUDIO_MODEL", "audio_model"),
+        ("FASE2_VISUAL_MODEL", "visual_model"),
+        ("FASE2_PAID_MODEL", "paid_model"),
+    ):
+        v = os.environ.get(env_k, "").strip()
+        if v:
+            setattr(cfg, attr, v)
+    for env_k, attr in (
+        ("FASE2_AUDIO_FREE_MODELS", "audio_free_models"),
+        ("FASE2_VISUAL_FREE_MODELS", "visual_free_models"),
+    ):
+        v = os.environ.get(env_k, "").strip()
+        if v:
+            setattr(cfg, attr, [x.strip() for x in v.split(",") if x.strip()])
+    env_ff = os.environ.get("FASE2_FORCE_FREE_ONLY", "").strip().lower()
+    if env_ff in ("1", "true", "yes", "si", "on"):
+        cfg.force_free_only = True
+    elif env_ff in ("0", "false", "no", "off"):
+        cfg.force_free_only = False
+
     if cli_overrides:
         for attr_name, val in cli_overrides.items():
             if val is not None and hasattr(cfg, attr_name):
                 setattr(cfg, attr_name, val)
+        if cli_overrides.get("gemini_model"):
+            m_cli = str(cli_overrides["gemini_model"]).strip()
+            if not cli_overrides.get("audio_model"):
+                cfg.audio_model = m_cli
+                cfg.audio_free_models = [m_cli]
+            if not cli_overrides.get("visual_model"):
+                cfg.visual_model = m_cli
+                cfg.visual_free_models = [m_cli]
 
     # Normalizar y validar opciones
     cfg.google_backend = str(cfg.google_backend or "auto").strip().lower()
@@ -178,6 +219,15 @@ def load_config(
         raise ValueError(f"reasoning_effort inválido: {cfg.reasoning_effort!r} (usa low|medium|high|xhigh)")
 
     cfg.fallback_model = str(cfg.fallback_model or "").strip()
+    cfg.audio_model = str(cfg.audio_model or "").strip()
+    cfg.visual_model = str(cfg.visual_model or "").strip()
+    cfg.paid_model = str(cfg.paid_model or "gemini-3.8-flash").strip()
+    cfg.force_free_only = bool(cfg.force_free_only)
+    for attr in ("audio_free_models", "visual_free_models"):
+        raw_l = getattr(cfg, attr)
+        if isinstance(raw_l, str):
+            raw_l = [x.strip() for x in raw_l.split(",") if x.strip()]
+        setattr(cfg, attr, [str(x).strip() for x in (raw_l or []) if str(x).strip()])
     cfg.service_tier = str(cfg.service_tier or "standard").strip().lower()
     if cfg.service_tier not in ("standard", "flex", "batch"):
         raise ValueError(f"service_tier inválido: {cfg.service_tier!r} (usa standard|flex|batch)")

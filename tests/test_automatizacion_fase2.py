@@ -394,6 +394,64 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
         mock_sleep.assert_not_called()
 
 
+    def test_multi_model_free_rotation_on_503_and_rpd_and_force_free_only(self) -> None:
+        from fase2_analizador.config import load_config
+        from fase2_analizador.gemini_client import reset_free_circuit_breaker
+
+        reset_free_circuit_breaker()
+        with patch.dict(
+            os.environ,
+            {
+                "FASE2_FORCE_FREE_ONLY": "true",
+                "FASE2_AUDIO_MODEL": "gemini-3.5-flash-lite",
+                "FASE2_AUDIO_FREE_MODELS": "gemini-3.5-flash-lite,gemini-3.8-flash",
+                "FASE2_VISUAL_MODEL": "gemini-3.8-flash",
+                "FASE2_VISUAL_FREE_MODELS": "gemini-3.8-flash,gemini-3.6-flash",
+                "FASE2_PAID_MODEL": "gemini-3.8-flash",
+            },
+            clear=False,
+        ):
+            cfg = load_config()
+            self.assertTrue(cfg.force_free_only)
+            self.assertEqual(cfg.audio_model, "gemini-3.5-flash-lite")
+            self.assertEqual(cfg.visual_free_models, ["gemini-3.8-flash", "gemini-3.6-flash"])
+            self.assertEqual(cfg.paid_model, "gemini-3.8-flash")
+
+        seen_models = []
+        def fake_http(method, url, api_key, payload=None, timeout=300):
+            m = payload["model"]
+            seen_models.append(m)
+            if m == "m-503":
+                raise GeminiClientError("HTTP 503", status_code=503, body="high demand")
+            if m == "m-rpd":
+                raise GeminiClientError("HTTP 429", status_code=429, body="GenerateRequestsPerDay limit: 20")
+            return {
+                "choices": [{"message": {"content": '{"eventos": []}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "t.mp3"
+            audio.write_bytes(b"ID3" + b"\x00" * 32)
+            with patch.dict(os.environ, {"GEMINI_FREE_API_KEY": "fk"}, clear=True), patch(
+                "fase2_analizador.gemini_client._http_json", side_effect=fake_http
+            ), patch("fase2_analizador.gemini_client.time.sleep"):
+                client = GeminiClient(allow_paid_fallback=False)
+                res = client.analyze_audio_group(
+                    audio_path=audio,
+                    audio_format="mp3",
+                    system_prompt="s",
+                    user_prompt="u",
+                    response_schema={"type": "object", "properties": {}},
+                    model="m-503",
+                    free_models=["m-503", "m-rpd", "m-ok"],
+                )
+                self.assertEqual(res.model_used, "m-ok")
+                self.assertEqual(seen_models, ["m-503", "m-rpd", "m-ok"])
+                self.assertFalse(client.is_free_rpd_exhausted(["m-503", "m-rpd", "m-ok"]))
+                self.assertTrue(client.is_free_rpd_exhausted(["m-rpd"]))
+
+
 class TestDefenseLayersAndLock(unittest.TestCase):
     """5. Defensa Capas 2 y 3 + Concurrencia (ProcessLock)."""
 

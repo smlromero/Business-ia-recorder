@@ -524,6 +524,7 @@ def _process_hybrid_group(
     catalog: List[Dict[str, str]],
     work_dir: Path,
     gemini_client: Optional[GeminiClient] = None,
+    step1_cache: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, str]]:
     """Ejecuta el flujo híbrido en 2 pasos (Audio agrupado -> Verificación visual quirúrgica) sobre 1 paquete."""
     group_dir = work_dir / f"grupo_{group_idx:02d}"
@@ -533,45 +534,17 @@ def _process_hybrid_group(
     _video_fn = gemini_client.analyze_video_clip if gemini_client is not None else analyze_video_clip
     _keyframes_fn = gemini_client.analyze_keyframes if gemini_client is not None else analyze_keyframes
 
-    segments: List[AudioSegmentMap] = []
-    seg_counter = 0
-    for pv in group:
-        if pv.duration_sec <= 0:
-            continue
-        seg_counter += 1
-        segments.append(
-            AudioSegmentMap(
-                segment_id=f"S{seg_counter}",
-                segment_index=seg_counter,
-                archivo=pv.row.archivo,
-                fecha=pv.row.fecha,
-                hora_inicio_bloque=pv.row.hora_inicio,
-                video_path=pv.video_path,
-                orig_start_sec=0.0,
-                orig_end_sec=pv.duration_sec,
-                audio_status=pv.audio.status,
-            )
-        )
-
-    audio_path, segments = extract_concat_audio(
-        segments,
-        group_dir / f"grupo_{group_idx:02d}_audio.mp3",
-        gap_sec=1.0,
-        audio_format="mp3",
-        bitrate=cfg.audio_bitrate_bps,
-    )
-    total_audio_sec = segments[-1].concat_end_sec if segments else 0.0
-    audio_mb = audio_path.stat().st_size / (1024 * 1024)
-    total_act_min = round(sum(pv.active_minutes for pv in group), 2)
-
-    print(
-        f"\n[Grupo {group_idx}] {len(group)} video(s) ({group[0].row.hora_inicio} -> {group[-1].row.hora_fin}) | "
-        f"{len(segments)} ventanas | {total_act_min:.2f} min activos | Audio MP3={audio_mb:.2f} MB"
-    )
+    audio_model = (getattr(cfg, "audio_model", "") or cfg.gemini_model).strip()
+    audio_free_models = list(getattr(cfg, "audio_free_models", []) or []) or [audio_model]
+    if audio_model and audio_model not in audio_free_models:
+        audio_free_models.insert(0, audio_model)
+    visual_model = (getattr(cfg, "visual_model", "") or cfg.gemini_model).strip()
+    visual_free_models = list(getattr(cfg, "visual_free_models", []) or []) or [visual_model]
+    if visual_model and visual_model not in visual_free_models:
+        visual_free_models.insert(0, visual_model)
+    paid_model = (getattr(cfg, "paid_model", "") or cfg.gemini_model).strip()
 
     system_prompt = build_static_system_prompt(catalog, cfg.currency_symbol)
-    user_prompt = build_audio_group_user_prompt(segments, total_audio_sec)
-
     stats: Dict[str, Any] = {
         "prompt_tokens": 0,
         "cached_tokens": 0,
@@ -580,31 +553,85 @@ def _process_hybrid_group(
         "models_used": set(),
     }
 
-    print(f"  [Paso 1 - Audio] Enviando a {cfg.gemini_model} (thinking={cfg.reasoning_effort}, tier={cfg.service_tier})...")
-    res1 = _audio_fn(
-        audio_path=audio_path,
-        audio_format="mp3",
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
-        model=cfg.gemini_model,
-        reasoning_effort=cfg.reasoning_effort,
-        service_tier=cfg.service_tier,
-        paid_service_tier=cfg.paid_service_tier,
-        allow_standard_fallback=cfg.allow_standard_fallback,
-        fallback_model=cfg.fallback_model,
-        free_cooldown_sec=cfg.free_cooldown_sec,
-        free_rpm_max_retries=cfg.free_rpm_max_retries,
-        free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
-    )
-    _accumulate_usage(stats, res1)
-    audio_events = res1.data.get("eventos", []) or []
-    print(
-        f"    -> Paso 1 detectó {len(audio_events)} candidato(s) en {res1.latency_sec:.1f}s "
-        f"[{res1.key_source.upper()}/{res1.tier_used}] | "
-        f"in={res1.usage.get('prompt_tokens', 0)} (cache={res1.usage.get('cached_tokens', 0)}) "
-        f"out={res1.usage.get('completion_tokens', 0)} think={res1.usage.get('reasoning_tokens', 0)}"
-    )
+    if step1_cache is not None and "res1" in step1_cache and "segments" in step1_cache:
+        segments = step1_cache["segments"]
+        res1 = step1_cache["res1"]
+        _accumulate_usage(stats, res1)
+        audio_events = res1.data.get("eventos", []) or []
+        print(
+            f"  [Paso 1 - Audio] Reutilizando cach? ({len(audio_events)} candidato(s), "
+            f"{res1.model_used}) tras reintento de Paso 2 sin reenviar audio."
+        )
+    else:
+        segments = []
+        seg_counter = 0
+        for pv in group:
+            if pv.duration_sec <= 0:
+                continue
+            seg_counter += 1
+            segments.append(
+                AudioSegmentMap(
+                    segment_id=f"S{seg_counter}",
+                    segment_index=seg_counter,
+                    archivo=pv.row.archivo,
+                    fecha=pv.row.fecha,
+                    hora_inicio_bloque=pv.row.hora_inicio,
+                    video_path=pv.video_path,
+                    orig_start_sec=0.0,
+                    orig_end_sec=pv.duration_sec,
+                    audio_status=pv.audio.status,
+                )
+            )
+
+        audio_path, segments = extract_concat_audio(
+            segments,
+            group_dir / f"grupo_{group_idx:02d}_audio.mp3",
+            gap_sec=1.0,
+            audio_format="mp3",
+            bitrate=cfg.audio_bitrate_bps,
+        )
+        total_audio_sec = segments[-1].concat_end_sec if segments else 0.0
+        audio_mb = audio_path.stat().st_size / (1024 * 1024)
+        total_act_min = round(sum(pv.active_minutes for pv in group), 2)
+
+        print(
+            f"\n[Grupo {group_idx}] {len(group)} video(s) ({group[0].row.hora_inicio} -> {group[-1].row.hora_fin}) | "
+            f"{len(segments)} ventanas | {total_act_min:.2f} min activos | Audio MP3={audio_mb:.2f} MB"
+        )
+        user_prompt = build_audio_group_user_prompt(segments, total_audio_sec)
+        print(
+            f"  [Paso 1 - Audio] Enviando a {audio_model} "
+            f"(Free={','.join(audio_free_models)}, thinking={cfg.reasoning_effort}, tier={cfg.service_tier})..."
+        )
+        res1 = _audio_fn(
+            audio_path=audio_path,
+            audio_format="mp3",
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+            model=audio_model,
+            reasoning_effort=cfg.reasoning_effort,
+            service_tier=cfg.service_tier,
+            paid_service_tier=cfg.paid_service_tier,
+            allow_standard_fallback=cfg.allow_standard_fallback,
+            fallback_model=cfg.fallback_model,
+            free_cooldown_sec=cfg.free_cooldown_sec,
+            free_rpm_max_retries=cfg.free_rpm_max_retries,
+            free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
+            free_models=audio_free_models,
+            paid_model=paid_model,
+        )
+        if step1_cache is not None:
+            step1_cache["segments"] = segments
+            step1_cache["res1"] = res1
+        _accumulate_usage(stats, res1)
+        audio_events = res1.data.get("eventos", []) or []
+        print(
+            f"    -> Paso 1 detect? {len(audio_events)} candidato(s) en {res1.latency_sec:.1f}s "
+            f"[{res1.key_source.upper()}/{res1.tier_used}/{res1.model_used}] | "
+            f"in={res1.usage.get('prompt_tokens', 0)} (cache={res1.usage.get('cached_tokens', 0)}) "
+            f"out={res1.usage.get('completion_tokens', 0)} think={res1.usage.get('reasoning_tokens', 0)}"
+        )
 
     pv_by_file = {pv.row.archivo: pv for pv in group}
     seg_by_id = {s.segment_id: s for s in segments}
@@ -690,7 +717,7 @@ def _process_hybrid_group(
                 file_path=send_v,
                 prompt=u_prompt,
                 response_schema=OPENAI_RESPONSE_SCHEMA,
-                model=cfg.gemini_model,
+                model=visual_model,
                 reasoning_effort=cfg.reasoning_effort,
                 system_prompt=system_prompt,
                 service_tier=cfg.service_tier,
@@ -700,6 +727,8 @@ def _process_hybrid_group(
                 free_cooldown_sec=cfg.free_cooldown_sec,
                 free_rpm_max_retries=cfg.free_rpm_max_retries,
                 free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
+                free_models=visual_free_models,
+                paid_model=paid_model,
                 return_meta=True,
             )
         else:
@@ -733,7 +762,7 @@ def _process_hybrid_group(
                 system_prompt=system_prompt,
                 user_prompt=u_prompt,
                 response_schema=OPENAI_RESPONSE_SCHEMA,
-                model=cfg.gemini_model,
+                model=visual_model,
                 reasoning_effort=cfg.reasoning_effort,
                 service_tier=cfg.service_tier,
                 paid_service_tier=cfg.paid_service_tier,
@@ -742,6 +771,8 @@ def _process_hybrid_group(
                 free_cooldown_sec=cfg.free_cooldown_sec,
                 free_rpm_max_retries=cfg.free_rpm_max_retries,
                 free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
+                free_models=visual_free_models,
+                paid_model=paid_model,
             )
 
         _accumulate_usage(stats, res2)
@@ -750,7 +781,7 @@ def _process_hybrid_group(
         print(
             f"    - Check {idx_label} ({seg.segment_id}, {label_src}): "
             f"-> {len(vis_events)} evento(s) | {res2.latency_sec:.1f}s "
-            f"[{res2.key_source.upper()}/{res2.tier_used}] | "
+            f"[{res2.key_source.upper()}/{res2.tier_used}/{res2.model_used}] | "
             f"in={res2.usage.get('prompt_tokens', 0)} (cache={res2.usage.get('cached_tokens', 0)})"
         )
         for ev in vis_events:
@@ -827,7 +858,7 @@ def _process_hybrid_group(
                 file_path=batch_video_path,
                 prompt=u_prompt,
                 response_schema=VISUAL_BATCH_RESPONSE_SCHEMA,
-                model=cfg.gemini_model,
+                model=visual_model,
                 reasoning_effort=cfg.reasoning_effort,
                 system_prompt=system_prompt,
                 service_tier=cfg.service_tier,
@@ -837,6 +868,8 @@ def _process_hybrid_group(
                 free_cooldown_sec=cfg.free_cooldown_sec,
                 free_rpm_max_retries=cfg.free_rpm_max_retries,
                 free_rpm_max_wait_sec=cfg.free_rpm_max_wait_sec,
+                free_models=visual_free_models,
+                paid_model=paid_model,
                 return_meta=True,
             )
             _accumulate_usage(stats, res2)
@@ -845,7 +878,7 @@ def _process_hybrid_group(
             print(
                 f"    - Lote {b_idx}/{len(batches)} [{clips_desc}] ({batch_mb:.2f} MB, {total_batch_sec:.0f}s) "
                 f"-> {len(vis_events)} evento(s) | {res2.latency_sec:.1f}s "
-                f"[{res2.key_source.upper()}/{res2.tier_used}] | "
+                f"[{res2.key_source.upper()}/{res2.tier_used}/{res2.model_used}] | "
                 f"in={res2.usage.get('prompt_tokens', 0)} (cache={res2.usage.get('cached_tokens', 0)})"
             )
             for ev in vis_events:
@@ -1177,6 +1210,7 @@ def _execute_group_with_503_retries(
     sla_rescue_start: str,
     sla_deadline: str,
     long_delays_sec: Tuple[int, ...] = LONG_RETRY_503_DELAYS_SEC,
+    force_free_only: bool = False,
 ) -> Any:
     """Ejecuta un grupo con hasta 2 pausas largas ante 503/504 conservando /tmp/, omitiéndolas en 03:20-03:45."""
     attempt = 0
@@ -1191,7 +1225,7 @@ def _execute_group_with_503_retries(
                 sla_rescue_start=sla_rescue_start,
                 sla_deadline=sla_deadline,
             )
-            if cur_phase == SchedulePhase.RESCUE_PAID_FLEX:
+            if cur_phase == SchedulePhase.RESCUE_PAID_FLEX and not force_free_only:
                 print(
                     f"  [Orquestador] HTTP {exc.status_code or '503/504'} en {group_label} "
                     f"durante ventana crítica ({sla_rescue_start}-{sla_deadline}): "
@@ -1243,6 +1277,9 @@ def _run_orchestrated_cycle(
         sla_rescue_start=sla_rescue_start,
         sla_deadline=sla_deadline,
     )
+    force_free_only = bool(getattr(cfg, "force_free_only", False))
+    if force_free_only and phase == SchedulePhase.RESCUE_PAID_FLEX:
+        phase = SchedulePhase.GOLDEN_FLUSH_FREE
 
     try:
         with ProcessLock(lock_path):
@@ -1276,7 +1313,7 @@ def _run_orchestrated_cycle(
                     phase=phase,
                     group_hours=cfg.group_hours,
                     max_wait_before_flush_min=max_wait_min,
-                    free_rpd_exhausted=gemini_client.is_free_rpd_exhausted(),
+                    free_rpd_exhausted=gemini_client.is_free_rpd_exhausted(list(dict.fromkeys((getattr(cfg, "audio_free_models", []) or [getattr(cfg, "audio_model", "") or cfg.gemini_model]) + (getattr(cfg, "visual_free_models", []) or [getattr(cfg, "visual_model", "") or cfg.gemini_model])))),
                 )
 
                 print(
@@ -1339,7 +1376,7 @@ def _run_orchestrated_cycle(
                     return 0, pacific_day
 
                 catalog = sheets.load_catalog()
-                gemini_client.allow_paid_fallback = plan.allow_paid_fallback
+                gemini_client.allow_paid_fallback = False if force_free_only else plan.allow_paid_fallback
 
                 hybrid_ready: List[PreparedVideo] = []
                 try:
@@ -1366,8 +1403,9 @@ def _run_orchestrated_cycle(
                             max_active_min=cfg.max_group_active_min,
                         )
                         for g_idx, grp in enumerate(groups, 1):
+                            g_step1_cache: Dict[str, Any] = {}
                             catalog = _execute_group_with_503_retries(
-                                run_fn=lambda _grp=grp, _idx=g_idx, _cat=catalog: _process_hybrid_group(
+                                run_fn=lambda _grp=grp, _idx=g_idx, _cat=catalog, _c=g_step1_cache: _process_hybrid_group(
                                     group=_grp,
                                     group_idx=_idx,
                                     cfg=cfg,
@@ -1376,11 +1414,13 @@ def _run_orchestrated_cycle(
                                     catalog=_cat,
                                     work_dir=work_dir,
                                     gemini_client=gemini_client,
+                                    step1_cache=_c,
                                 ),
                                 group_label=f"grupo {g_idx}/{len(groups)}",
                                 tz_lima=tz_lima,
                                 sla_rescue_start=sla_rescue_start,
                                 sla_deadline=sla_deadline,
+                                force_free_only=force_free_only,
                             )
                 except FreeQuotaExhaustedError as exc:
                     print(f"  [Orquestador] Cuota Free RPD agotada en este ciclo: {exc}")

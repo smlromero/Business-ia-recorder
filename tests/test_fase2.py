@@ -621,7 +621,7 @@ class TestMotionRoiAndGrouping(unittest.TestCase):
     def test_audio_first_defaults_and_dynamic_visual_partition(self) -> None:
         cfg = AnalyzerConfig()
         self.assertEqual(cfg.audio_bitrate_bps, 16000)
-        self.assertAlmostEqual(cfg.max_group_active_min, 60.0)
+        self.assertAlmostEqual(cfg.max_group_active_min, 65.0)
         self.assertEqual(cfg.visual_batch_size, 10)
         self.assertAlmostEqual(cfg.visual_batch_max_duration_sec, 360.0)
 
