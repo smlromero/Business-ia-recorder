@@ -325,9 +325,9 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
                 clear=False,
             ), patch(
                 "fase2_analizador.gemini_client._http_json", side_effect=fake_http_json
-            ), patch("fase2_analizador.gemini_client.time.sleep"):
+            ), patch("fase2_analizador.gemini_client.time.sleep") as mock_sleep:
                 client = GeminiClient(allow_paid_fallback=False)
-                with self.assertRaises(GeminiClientError):
+                with self.assertRaises(GeminiClientError) as ctx:
                     client.analyze_audio_group(
                         audio_path=audio,
                         audio_format="mp3",
@@ -335,8 +335,121 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
                         user_prompt="usr",
                         response_schema={"type": "object", "properties": {}},
                     )
+                self.assertEqual(ctx.exception.status_code, 503)
+                self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [25.0])
+                self.assertEqual(len(called_keys), 2)
                 self.assertTrue(all(k == "free-key-1" for k in called_keys))
                 self.assertNotIn("paid-key-2", called_keys)
+
+    def test_group_503_long_retries_recover_and_skip_in_rescue_window(self) -> None:
+        from zoneinfo import ZoneInfo
+        from fase2_analizador.analyzer import _execute_group_with_503_retries
+
+        tz_lima = ZoneInfo("America/Lima")
+
+        # (a) Fuera de ventana crítica (14:00): espera 180s, y al 2do intento recupera
+        attempts = {"n": 0}
+        def flaky_group():
+            attempts["n"] += 1
+            if attempts["n"] <= 1:
+                raise GeminiClientError("HTTP 503", status_code=503, body="Service Unavailable")
+            return ["ok"]
+
+        class FixedDayDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 19, 14, 0, 0, tzinfo=tz)
+
+        with patch("fase2_analizador.analyzer.datetime", FixedDayDT), patch(
+            "fase2_analizador.analyzer.time.sleep"
+        ) as mock_sleep:
+            res = _execute_group_with_503_retries(flaky_group, "grupo 1/1", tz_lima, "03:20", "03:45")
+        self.assertEqual(res, ["ok"])
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [180])
+
+        # (b) Si persiste tras 2 pausas largas, relanza GeminiClientError(503) para cierre limpio del ciclo
+        def always_503():
+            raise GeminiClientError("HTTP 503", status_code=503, body="Service Unavailable")
+
+        with patch("fase2_analizador.analyzer.datetime", FixedDayDT), patch(
+            "fase2_analizador.analyzer.time.sleep"
+        ) as mock_sleep:
+            with self.assertRaises(GeminiClientError) as ctx:
+                _execute_group_with_503_retries(always_503, "grupo 1/1", tz_lima, "03:20", "03:45")
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [180])
+
+        # (c) Dentro de ventana crítica 03:20-03:45 (03:25): omite pausas largas sin dormir
+        class FixedRescueDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 19, 3, 25, 0, tzinfo=tz)
+
+        with patch("fase2_analizador.analyzer.datetime", FixedRescueDT), patch(
+            "fase2_analizador.analyzer.time.sleep"
+        ) as mock_sleep:
+            with self.assertRaises(GeminiClientError):
+                _execute_group_with_503_retries(always_503, "grupo 1/1", tz_lima, "03:20", "03:45")
+        mock_sleep.assert_not_called()
+
+
+    def test_multi_model_free_rotation_on_503_and_rpd_and_force_free_only(self) -> None:
+        from fase2_analizador.config import load_config
+        from fase2_analizador.gemini_client import reset_free_circuit_breaker
+
+        reset_free_circuit_breaker()
+        with patch.dict(
+            os.environ,
+            {
+                "FASE2_FORCE_FREE_ONLY": "true",
+                "FASE2_AUDIO_MODEL": "gemini-3.5-flash-lite",
+                "FASE2_AUDIO_FREE_MODELS": "gemini-3.5-flash-lite,gemini-3.8-flash",
+                "FASE2_VISUAL_MODEL": "gemini-3.8-flash",
+                "FASE2_VISUAL_FREE_MODELS": "gemini-3.8-flash,gemini-3.6-flash",
+                "FASE2_PAID_MODEL": "gemini-3.8-flash",
+            },
+            clear=False,
+        ):
+            cfg = load_config()
+            self.assertTrue(cfg.force_free_only)
+            self.assertEqual(cfg.audio_model, "gemini-3.5-flash-lite")
+            self.assertEqual(cfg.visual_free_models, ["gemini-3.8-flash", "gemini-3.6-flash"])
+            self.assertEqual(cfg.paid_model, "gemini-3.8-flash")
+
+        seen_models = []
+        def fake_http(method, url, api_key, payload=None, timeout=300):
+            m = payload["model"]
+            seen_models.append(m)
+            if m == "m-503":
+                raise GeminiClientError("HTTP 503", status_code=503, body="high demand")
+            if m == "m-rpd":
+                raise GeminiClientError("HTTP 429", status_code=429, body="GenerateRequestsPerDay limit: 20")
+            return {
+                "choices": [{"message": {"content": '{"eventos": []}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "t.mp3"
+            audio.write_bytes(b"ID3" + b"\x00" * 32)
+            with patch.dict(os.environ, {"GEMINI_FREE_API_KEY": "fk"}, clear=True), patch(
+                "fase2_analizador.gemini_client._http_json", side_effect=fake_http
+            ), patch("fase2_analizador.gemini_client.time.sleep"):
+                client = GeminiClient(allow_paid_fallback=False)
+                res = client.analyze_audio_group(
+                    audio_path=audio,
+                    audio_format="mp3",
+                    system_prompt="s",
+                    user_prompt="u",
+                    response_schema={"type": "object", "properties": {}},
+                    model="m-503",
+                    free_models=["m-503", "m-rpd", "m-ok"],
+                )
+                self.assertEqual(res.model_used, "m-ok")
+                self.assertEqual(seen_models, ["m-503", "m-rpd", "m-ok"])
+                self.assertFalse(client.is_free_rpd_exhausted(["m-503", "m-rpd", "m-ok"]))
+                self.assertTrue(client.is_free_rpd_exhausted(["m-rpd"]))
 
 
 class TestDefenseLayersAndLock(unittest.TestCase):
@@ -445,6 +558,55 @@ class TestGoogleBackendResolution(unittest.TestCase):
             self.assertEqual(resolve_google_backend("cli", str(creds)), "cli")
             self.assertEqual(resolve_google_backend("google_api", missing), "google_api")
 
+
+
+class TestCorruptMediaResilience(unittest.TestCase):
+    def test_safe_decode_packet_ignores_av_error(self) -> None:
+        import av
+        from fase2_analizador.motion_filter import _safe_decode_packet
+
+        try:
+            err = av.error.InvalidDataError(1094995529, "Invalid data")
+        except TypeError:
+            err = getattr(av, "FFmpegError", OSError)(1094995529, "Invalid data")
+
+        class BadPacket:
+            def decode(self):
+                raise err
+
+        self.assertEqual(_safe_decode_packet(BadPacket()), [])
+
+    def test_inspect_audio_survives_corrupt_packet_without_crashing(self) -> None:
+        import av
+        from unittest.mock import MagicMock, patch
+        from fase2_analizador.motion_filter import inspect_audio
+
+        try:
+            err = av.error.InvalidDataError(1094995529, "Invalid data")
+        except TypeError:
+            err = getattr(av, "FFmpegError", OSError)(1094995529, "Invalid data")
+
+        class BadPacket:
+            dts = 1
+            def decode(self):
+                raise err
+
+        fake_stream = MagicMock()
+        fake_stream.type = "audio"
+        fake_stream.rate = 16000
+
+        fake_container = MagicMock()
+        fake_container.streams = [fake_stream]
+        fake_container.demux.return_value = [BadPacket()]
+        fake_container.__enter__.return_value = fake_container
+        fake_container.__exit__.return_value = False
+
+        with patch("fase2_analizador.motion_filter.av.open", return_value=fake_container):
+            rep = inspect_audio("/tmp/corrupt_1s.mp4")
+
+        self.assertTrue(rep.has_stream)
+        self.assertEqual(rep.status, "MUDO_CAMARA")
+        self.assertEqual(rep.max_abs, 0)
 
 if __name__ == "__main__":
     unittest.main()

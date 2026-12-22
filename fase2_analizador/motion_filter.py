@@ -1,4 +1,4 @@
-"""Inspección de audio, detección de ventanas con movimiento, recorte sin recodificar y compresión ligera."""
+"""Inspección y concatenación de audio, recorte quirúrgico, compresión y lotes visuales."""
 
 from __future__ import annotations
 
@@ -10,9 +10,29 @@ import struct
 from typing import Any, Dict, List, Optional, Tuple
 
 import av
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
+from PIL import Image, ImageDraw, ImageFont
 
-from .config import AnalyzerConfig
+
+_AV_DECODE_ERRORS = tuple(
+    dict.fromkeys(
+        cls
+        for cls in (
+            getattr(av, "FFmpegError", None),
+            getattr(av, "AVError", None),
+            getattr(getattr(av, "error", None), "FFmpegError", None),
+            getattr(getattr(av, "error", None), "InvalidDataError", None),
+        )
+        if isinstance(cls, type) and issubclass(cls, BaseException)
+    )
+) or (OSError, ValueError)
+
+
+def _safe_decode_packet(packet: Any) -> List[Any]:
+    """Decodifica un paquete PyAV ignorando paquetes corruptos (InvalidDataError/FFmpegError)."""
+    try:
+        return list(packet.decode())
+    except _AV_DECODE_ERRORS:
+        return []
 
 
 @dataclass
@@ -23,14 +43,6 @@ class AudioReport:
     rms_dbfs: float
     max_abs: int
     sample_rate: int
-
-
-@dataclass
-class ActiveWindow:
-    start_sec: float
-    end_sec: float
-    peak_rms: float
-    hits: int
 
 
 @dataclass
@@ -46,8 +58,6 @@ class AudioSegmentMap:
     concat_start_sec: float = 0.0
     concat_end_sec: float = 0.0
     audio_status: str = "OK"
-    window_hits: int = 0
-    peak_rms: float = 0.0
 
 
 @dataclass
@@ -64,18 +74,6 @@ class VisualBatchSegmentMap:
     batch_start_sec: float = 0.0
     batch_end_sec: float = 0.0
     audio_hypothesis: Optional[Dict[str, Any]] = None
-
-
-def crop_to_roi(img: Image.Image, roi_box: Optional[List[float]]) -> Image.Image:
-    """Recorta una imagen a las coordenadas normalizadas [x1, y1, x2, y2] si se configuró ROI."""
-    if not roi_box or len(roi_box) != 4:
-        return img
-    w, h = img.size
-    x1 = max(0, min(w - 4, int(round(float(roi_box[0]) * w))))
-    y1 = max(0, min(h - 4, int(round(float(roi_box[1]) * h))))
-    x2 = max(x1 + 4, min(w, int(round(float(roi_box[2]) * w))))
-    y2 = max(y1 + 4, min(h, int(round(float(roi_box[3]) * h))))
-    return img.crop((x1, y1, x2, y2))
 
 
 def get_video_duration_sec(video_path: str | Path) -> float:
@@ -117,23 +115,26 @@ def inspect_audio(video_path: str | Path) -> AudioReport:
         sum_sq = 0.0
         max_abs = 0
 
-        for packet in container.demux(a_stream):
-            if packet.dts is None:
-                continue
-            for frame in packet.decode():
-                for rframe in resampler.resample(frame):
-                    raw = bytes(rframe.planes[0])
-                    n = len(raw) // 2
-                    if n <= 0:
-                        continue
-                    samples = struct.unpack(f"<{n}h", raw)
-                    fmin = min(samples)
-                    fmax = max(samples)
-                    local_peak = max(abs(fmin), abs(fmax))
-                    if local_peak > max_abs:
-                        max_abs = local_peak
-                    sum_sq += sum(x * x for x in samples)
-                    total_samples += n
+        try:
+            for packet in container.demux(a_stream):
+                if packet.dts is None:
+                    continue
+                for frame in _safe_decode_packet(packet):
+                    for rframe in resampler.resample(frame):
+                        raw = bytes(rframe.planes[0])
+                        n = len(raw) // 2
+                        if n <= 0:
+                            continue
+                        samples = struct.unpack(f"<{n}h", raw)
+                        fmin = min(samples)
+                        fmax = max(samples)
+                        local_peak = max(abs(fmin), abs(fmax))
+                        if local_peak > max_abs:
+                            max_abs = local_peak
+                        sum_sq += sum(x * x for x in samples)
+                        total_samples += n
+        except _AV_DECODE_ERRORS:
+            pass
 
         if total_samples == 0:
             return AudioReport(
@@ -158,134 +159,6 @@ def inspect_audio(video_path: str | Path) -> AudioReport:
             max_abs=max_abs,
             sample_rate=rate,
         )
-
-
-def group_motion_samples(
-    samples: List[Tuple[float, float]],
-    duration_sec: float,
-    cfg: AnalyzerConfig,
-) -> List[ActiveWindow]:
-    """Agrupa muestras (tiempo_seg, rms_diferencia) en ventanas activas con padding, fusión y partición."""
-    if not samples or duration_sec <= 0.0:
-        return []
-
-    max_gap_within_cluster = max(cfg.motion_sample_step_sec * 3.0, 10.0)
-    raw_clusters: List[ActiveWindow] = []
-    current: Optional[ActiveWindow] = None
-
-    for t, rms in samples:
-        if rms < cfg.motion_threshold_rms:
-            continue
-        if current is None:
-            current = ActiveWindow(start_sec=t, end_sec=t, peak_rms=rms, hits=1)
-        elif (t - current.end_sec) <= max_gap_within_cluster:
-            current.end_sec = t
-            current.peak_rms = max(current.peak_rms, rms)
-            current.hits += 1
-        else:
-            raw_clusters.append(current)
-            current = ActiveWindow(start_sec=t, end_sec=t, peak_rms=rms, hits=1)
-
-    if current is not None:
-        raw_clusters.append(current)
-
-    # Filtrar ruido aislado
-    valid: List[ActiveWindow] = []
-    for w in raw_clusters:
-        if w.hits >= cfg.motion_min_hits or w.peak_rms >= cfg.motion_spike_rms:
-            padded_start = max(0.0, w.start_sec - cfg.clip_pad_before_sec)
-            padded_end = min(duration_sec, w.end_sec + cfg.clip_pad_after_sec)
-            valid.append(
-                ActiveWindow(
-                    start_sec=padded_start,
-                    end_sec=padded_end,
-                    peak_rms=round(w.peak_rms, 2),
-                    hits=w.hits,
-                )
-            )
-
-    if not valid:
-        return []
-
-    # Fusionar ventanas solapadas o separadas por <= clip_merge_gap_sec
-    valid.sort(key=lambda w: w.start_sec)
-    merged: List[ActiveWindow] = [valid[0]]
-    for w in valid[1:]:
-        last = merged[-1]
-        if (w.start_sec - last.end_sec) <= cfg.clip_merge_gap_sec:
-            last.end_sec = max(last.end_sec, w.end_sec)
-            last.peak_rms = max(last.peak_rms, w.peak_rms)
-            last.hits += w.hits
-        else:
-            merged.append(w)
-
-    # Dividir ventanas que excedan clip_max_duration_sec con solape clip_overlap_sec
-    final_windows: List[ActiveWindow] = []
-    max_dur = float(cfg.clip_max_duration_sec)
-    overlap = float(cfg.clip_overlap_sec)
-    for w in merged:
-        if (w.end_sec - w.start_sec) <= max_dur:
-            final_windows.append(w)
-            continue
-        cursor = w.start_sec
-        while cursor < w.end_sec:
-            chunk_end = min(w.end_sec, cursor + max_dur)
-            final_windows.append(
-                ActiveWindow(
-                    start_sec=round(cursor, 2),
-                    end_sec=round(chunk_end, 2),
-                    peak_rms=w.peak_rms,
-                    hits=w.hits,
-                )
-            )
-            if chunk_end >= w.end_sec:
-                break
-            cursor = max(cursor + 1.0, chunk_end - overlap)
-
-    return final_windows
-
-
-def detect_active_windows(video_path: str | Path, cfg: AnalyzerConfig) -> Tuple[List[ActiveWindow], float]:
-    """Escanea keyframes periódicamente (aplicando ROI si existe) y devuelve ventanas activas."""
-    duration_sec = get_video_duration_sec(video_path)
-    if duration_sec <= 0.0:
-        return [], 0.0
-
-    samples: List[Tuple[float, float]] = []
-    step = max(1, int(cfg.motion_sample_step_sec))
-    roi_box = getattr(cfg, "roi_box", None)
-
-    with av.open(str(video_path)) as container:
-        video_streams = [s for s in container.streams if s.type == "video"]
-        if not video_streams:
-            return [], duration_sec
-        v_stream = video_streams[0]
-        v_stream.codec_context.thread_type = "AUTO"
-
-        prev_small: Optional[Image.Image] = None
-        prev_t: Optional[float] = None
-
-        target_sec = 0
-        end_limit = max(1, int(math.floor(duration_sec)))
-        while target_sec < end_limit:
-            container.seek(int(target_sec * 1_000_000), any_frame=False, backward=True)
-            for frame in container.decode(v_stream):
-                t = float(frame.pts * v_stream.time_base) if frame.pts is not None else float(target_sec)
-                if prev_t is not None and t <= prev_t + 0.25:
-                    continue
-                gray = frame.reformat(width=160, height=90, format="gray")
-                small = crop_to_roi(Image.frombytes("L", (160, 90), bytes(gray.planes[0])), roi_box)
-                if prev_small is not None:
-                    diff = ImageChops.difference(small, prev_small)
-                    rms = float(ImageStat.Stat(diff).rms[0])
-                    samples.append((t, rms))
-                prev_small = small
-                prev_t = t
-                break
-            target_sec += step
-
-    windows = group_motion_samples(samples, duration_sec, cfg)
-    return windows, duration_sec
 
 
 def cut_clip(
@@ -437,7 +310,7 @@ def compress_clip_for_api(
                 if pkt.dts is None:
                     continue
                 if pkt.stream.index == in_v.index:
-                    for frame in pkt.decode():
+                    for frame in _safe_decode_packet(pkt):
                         t = (
                             float(frame.pts * in_v.time_base)
                             if (frame.pts is not None and in_v.time_base)
@@ -456,7 +329,7 @@ def compress_clip_for_api(
                             if next_sample_t < t:
                                 next_sample_t = t + sample_interval
                 elif out_a is not None and resampler is not None:
-                    for frame in pkt.decode():
+                    for frame in _safe_decode_packet(pkt):
                         for rframe in resampler.resample(frame):
                             rframe.pts = audio_samples_pts
                             rframe.time_base = Fraction(1, 16000)
@@ -484,7 +357,7 @@ def extract_concat_audio(
     dst_audio_path: str | Path,
     gap_sec: float = 1.0,
     audio_format: str = "mp3",
-    bitrate: int = 32000,
+    bitrate: int = 16000,
 ) -> Tuple[Path, List[AudioSegmentMap]]:
     """Extrae y concatena el audio mono 16 kHz de múltiples segmentos de uno o varios videos."""
     if not segments:
@@ -546,7 +419,7 @@ def extract_concat_audio(
                         if pkt.dts is None:
                             continue
                         stop_seg = False
-                        for fr in pkt.decode():
+                        for fr in _safe_decode_packet(pkt):
                             if fr.pts is not None and in_a.time_base:
                                 t = float(fr.pts * in_a.time_base)
                             else:
@@ -880,7 +753,7 @@ def _encode_concat_visual_batch_once(
                         if pkt.stream.index == in_v.index:
                             if video_done:
                                 continue
-                            for fr in pkt.decode():
+                            for fr in _safe_decode_packet(pkt):
                                 t = (
                                     float(fr.pts * in_v.time_base)
                                     if (fr.pts is not None and in_v.time_base)
@@ -907,7 +780,7 @@ def _encode_concat_visual_batch_once(
                                     if next_sample_t < t:
                                         next_sample_t = t + sample_interval
                         elif resampler is not None and out_a is not None and not audio_done:
-                            for fr in pkt.decode():
+                            for fr in _safe_decode_packet(pkt):
                                 t = (
                                     float(fr.pts * in_a.time_base)
                                     if (fr.pts is not None and in_a.time_base)

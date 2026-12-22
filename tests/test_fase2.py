@@ -36,19 +36,15 @@ from fase2_analizador.gemini_client import (
     write_batch_jsonl,
 )
 from fase2_analizador.motion_filter import (
-    ActiveWindow,
     AudioReport,
     AudioSegmentMap,
     VisualBatchSegmentMap,
     build_concat_visual_batch,
     compress_clip_for_api,
     concat_second_to_orig_second,
-    crop_to_roi,
     cut_clip,
-    detect_active_windows,
     extract_concat_audio,
     extract_keyframes,
-    group_motion_samples,
     inspect_audio,
     map_concat_second_to_segment,
     map_visual_batch_event_to_segment,
@@ -250,7 +246,7 @@ class TestGemini4ConfigAndFallback(unittest.TestCase):
                 encoding="utf-8",
             )
             cfg = load_config(str(cfg_p))
-            self.assertEqual(cfg.roi_box, [0.4, 0.02, 0.98, 0.57])
+            self.assertFalse(hasattr(cfg, 'roi_box'))
             self.assertEqual(cfg.reasoning_effort, "high")
             self.assertAlmostEqual(cfg.video_fps, 0.5)
             self.assertAlmostEqual(cfg.free_cooldown_sec, 180.0)
@@ -589,75 +585,6 @@ class TestCsvIndexPreservation(unittest.TestCase):
 
 
 class TestMotionRoiAndGrouping(unittest.TestCase):
-    def test_group_motion_samples_merges_and_splits(self) -> None:
-        cfg = AnalyzerConfig(
-            motion_sample_step_sec=3,
-            motion_threshold_rms=9.0,
-            motion_spike_rms=15.0,
-            motion_min_hits=2,
-            clip_pad_before_sec=10,
-            clip_pad_after_sec=10,
-            clip_merge_gap_sec=20,
-            clip_max_duration_sec=60,
-            clip_overlap_sec=5,
-        )
-        samples = [
-            (30.0, 12.0),
-            (33.0, 14.0),  # burst 1: [20, 43]
-            (100.0, 10.0), # ruido de 1 hit < spike -> ignorado
-            (200.0, 18.0), # spike -> válido
-            (240.0, 19.0),
-            (280.0, 18.0), # [190, 290] (100s > max 60s -> se parte en 2)
-        ]
-        windows = group_motion_samples(samples, duration_sec=400.0, cfg=cfg)
-        self.assertGreaterEqual(len(windows), 3)
-        self.assertAlmostEqual(windows[0].start_sec, 20.0)
-        self.assertAlmostEqual(windows[0].end_sec, 43.0)
-        self.assertAlmostEqual(windows[1].end_sec - windows[2].start_sec, 5.0)
-
-    def test_crop_to_roi_dimensions(self) -> None:
-        img = Image.new("L", (160, 90), color=0)
-        cropped = crop_to_roi(img, [0.40, 0.02, 0.98, 0.57])
-        self.assertEqual(cropped.size, (93, 49))
-        self.assertEqual(crop_to_roi(img, None).size, (160, 90))
-
-    def test_group_prepared_videos_respects_hours_and_active_caps(self) -> None:
-        def make_pv(hora: str, act_min: float) -> PreparedVideo:
-            row = IndexVideoRow(
-                fecha="2026-12-15",
-                hora_inicio=hora,
-                hora_fin=hora,
-                duracion_min=30.0,
-                tamano_mb=250.0,
-                calidad="2K",
-                audio="SI",
-                archivo=f"caja_{hora}.mp4",
-                ruta_completa="",
-                subido_drive="SI",
-                analizado_ia="PENDIENTE",
-            )
-            return PreparedVideo(
-                row=row,
-                video_dir=Path("/tmp"),
-                video_path=Path(f"/tmp/{row.archivo}"),
-                audio=AudioReport(True, "OK", -10.0, -25.0, 10000, 16000),
-                windows=[ActiveWindow(0.0, act_min * 60.0, 20.0, 10)],
-                duration_sec=1800.0,
-                actual_dur_min=30.0,
-                active_minutes=act_min,
-                start_dt=datetime.strptime(f"2026-12-15 {hora}", "%Y-%m-%d %H:%M:%S"),
-            )
-
-        # 5 videos con poca actividad: 4 entran en 2.0h (06:30..08:30), el 5to excede 2h
-        vids_time = [make_pv(h, 2.0) for h in ("06:30:00", "07:00:00", "07:30:00", "08:00:00", "08:30:00")]
-        g_time = group_prepared_videos(vids_time, group_hours=2.0, max_active_min=18.0)
-        self.assertEqual([len(g) for g in g_time], [4, 1])
-
-        # Videos con mucha actividad (10 min c/u): el tope max_active_min=18 parte en 1 por grupo
-        vids_busy = [make_pv(h, 10.0) for h in ("10:00:00", "10:30:00")]
-        g_busy = group_prepared_videos(vids_busy, group_hours=2.0, max_active_min=18.0)
-        self.assertEqual([len(g) for g in g_busy], [1, 1])
-
     def test_coalesce_visual_targets_merges_overlapping_silent_bursts(self) -> None:
         s1 = AudioSegmentMap("S1", 1, "b.mp4", "2026-12-15", "06:30:01", Path("/tmp/b.mp4"), 10.0, 90.0)
         s6 = AudioSegmentMap("S6", 6, "b.mp4", "2026-12-15", "06:30:01", Path("/tmp/b.mp4"), 1498.0, 1648.0)
@@ -675,25 +602,41 @@ class TestMotionRoiAndGrouping(unittest.TestCase):
     def test_compute_surgical_clip_bounds_adds_20s_tail(self) -> None:
         seg = AudioSegmentMap("S1", 1, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 10.0, 120.0)
         # (a) Candidato normal: [46, 86] (+20s extra al final respecto a +16s/+6s)
-        s_a, e_a = compute_surgical_clip_bounds(seg, 50.0, 55.0, video_duration_sec=1800.0, is_silent_roi=False)
+        s_a, e_a = compute_surgical_clip_bounds(seg, 50.0, 55.0, video_duration_sec=1800.0)
         self.assertEqual((s_a, e_a), (46.0, 86.0))
 
         # (b) Evento al borde final de `seg`: extiende hasta +20s sin superar duración del video
         seg_edge = AudioSegmentMap("S2", 2, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 10.0, 90.0)
-        s_b, e_b = compute_surgical_clip_bounds(seg_edge, 80.0, 85.0, video_duration_sec=1800.0, is_silent_roi=False)
+        s_b, e_b = compute_surgical_clip_bounds(seg_edge, 80.0, 85.0, video_duration_sec=1800.0)
         self.assertEqual((s_b, e_b), (76.0, 110.0))
-        _, e_b_cap = compute_surgical_clip_bounds(seg_edge, 80.0, 85.0, video_duration_sec=98.0, is_silent_roi=False)
+        _, e_b_cap = compute_surgical_clip_bounds(seg_edge, 80.0, 85.0, video_duration_sec=98.0)
         self.assertEqual(e_b_cap, 98.0)
 
         # (c) Tope máximo de clip quirúrgico: 55.0 s
         seg_long = AudioSegmentMap("S3", 3, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 0.0, 150.0)
-        s_c, e_c = compute_surgical_clip_bounds(seg_long, 20.0, 90.0, video_duration_sec=1800.0, is_silent_roi=False)
+        s_c, e_c = compute_surgical_clip_bounds(seg_long, 20.0, 90.0, video_duration_sec=1800.0)
         self.assertEqual((s_c, e_c), (16.0, 71.0))
 
-        # (d) Ventana silenciosa ROI: 55.0 s de duración
-        seg_sil = AudioSegmentMap("S4", 4, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 100.0, 200.0)
-        s_d, e_d = compute_surgical_clip_bounds(seg_sil, 100.0, 200.0, video_duration_sec=1800.0, is_silent_roi=True)
-        self.assertEqual((s_d, e_d), (110.0, 165.0))
+
+    def test_audio_first_defaults_and_dynamic_visual_partition(self) -> None:
+        cfg = AnalyzerConfig()
+        self.assertEqual(cfg.audio_bitrate_bps, 16000)
+        self.assertAlmostEqual(cfg.max_group_active_min, 65.0)
+        self.assertEqual(cfg.visual_batch_size, 10)
+        self.assertAlmostEqual(cfg.visual_batch_max_duration_sec, 360.0)
+
+        # 8 clips de 40s (320s <= 360s y 8 <= 10) deben caber en 1 solo lote
+        seg = AudioSegmentMap("S1", 1, "c.mp4", "2026-12-19", "09:00:00", Path("/tmp/c.mp4"), 0.0, 1800.0)
+        targets_8 = [(seg, float(i * 60), float(i * 60 + 40), {"producto": f"P{i}"}) for i in range(8)]
+        batches_8 = partition_visual_targets(targets_8, max_batch_size=10, max_batch_duration_sec=360.0)
+        self.assertEqual(len(batches_8), 1)
+        self.assertEqual(len(batches_8[0]), 8)
+
+        # 10 clips de 45s (450s > 360s) deben dividirse por tope de duración
+        targets_10 = [(seg, float(i * 60), float(i * 60 + 45), {"producto": f"P{i}"}) for i in range(10)]
+        batches_10 = partition_visual_targets(targets_10, max_batch_size=10, max_batch_duration_sec=360.0)
+        self.assertEqual(len(batches_10), 2)
+        self.assertEqual([len(b) for b in batches_10], [8, 2])
 
     def test_partition_visual_targets_balanced_and_duration_cap(self) -> None:
         def make_target(idx: int, dur_sec: float = 40.0):
@@ -769,7 +712,7 @@ class TestMotionRoiAndGrouping(unittest.TestCase):
         self.assertIn("CLIP V1", prompt)
         self.assertIn("CLIP V2", prompt)
         self.assertIn("Hipótesis Paso 1", prompt)
-        self.assertIn("Ventana silenciosa ROI", prompt)
+        self.assertIn("Sin hipótesis previa de audio", prompt)
         self.assertIn("42s..82s", prompt)
 
         required_fields = VISUAL_BATCH_RESPONSE_SCHEMA["properties"]["eventos"]["items"]["required"]

@@ -358,7 +358,7 @@ def build_audio_group_user_prompt(
     segments_table = "\n".join(table_lines)
 
     return f"""PASO 1 (SOLO AUDIO AGRUPADO):
-Estás escuchando un audio MP3 continuo de {int(round(total_audio_sec))} segundos que reúne únicamente los tramos con actividad de caja ordenados cronológicamente (con ~1s de silencio entre segmentos).
+Estás escuchando un audio MP3 continuo de {int(round(total_audio_sec))} segundos que reúne el audio íntegro de los bloques de video ordenados cronológicamente (con ~1s de silencio entre archivos).
 
 MAPA EXACTO DE SEGMENTOS:
 {segments_table}
@@ -371,7 +371,7 @@ INSTRUCCIONES ESPECÍFICAS DEL PASO 1:
    - No se escucha con certeza el monto final cobrado (`monto_detectado: null`).
    - No se distingue por voz si pagó en `EFECTIVO` o `DIGITAL` (`metodo_pago: "NO_VISIBLE"`).
    - Hay duda razonable de si fue una venta real en mostrador o una charla informal / llamada telefónica.
-4. Si por voz TODO queda claro con certeza alta (`producto`, `monto_detectado` y `metodo_pago` confirmados), marca `necesita_verificacion_visual: false`.
+4. Si por voz TODO queda claro con certeza alta (`producto`, `monto_detectado` y `metodo_pago` distinto de `NO_VISIBLE` confirmados), marca `necesita_verificacion_visual: false` para registro directo sin video.
 5. No inventes marcas ni montos que no se escuchen en el audio."""
 
 
@@ -402,10 +402,9 @@ def build_visual_confirm_user_prompt(
         )
     else:
         hyp_text = (
-            "VENTANA DE MOVIMIENTO SILENCIOSO / SIN EVENTO EN AUDIO:\n"
-            "El filtro de movimiento en caja detectó actividad física en este tramo, pero en el audio no hubo diálogo claro de cobro. "
-            "Observa cuidadosamente si hubo una venta silenciosa (cliente señalando o pagando por Yape/efectivo sin hablar), ingreso de mercadería o egreso. "
-            "Si confirmas que solo era limpieza, vendedor acomodando solo o falsa alarma sin transacción, devuelve `\"eventos\": []`."
+            "VERIFICACIÓN VISUAL SIN HIPÓTESIS PREVIA:\n"
+            "Observa cuidadosamente si hubo una transacción real en caja (venta, ingreso de mercadería o egreso). "
+            "Si confirmas que no hubo transacción real, devuelve `\"eventos\": []`."
         )
 
     frames_note = ""
@@ -459,8 +458,7 @@ def build_visual_batch_user_prompt(
             )
         else:
             hyp_desc = (
-                "  Ventana silenciosa ROI (sin evento en audio): verifica si hubo venta silenciosa, ingreso "
-                "o egreso; si solo es limpieza, vendedor acomodando solo o falsa alarma, NO emitas evento para este clip_id."
+                "  Sin hipótesis previa de audio: verifica si hubo transacción real; si no hubo, NO emitas evento para este clip_id."
             )
 
         clip_blocks.append(
