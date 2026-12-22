@@ -1,51 +1,34 @@
 # Business-ia-recorder
 
-Sistema ligero para capturar video y audio en caja con una cámara **TP-Link Tapo C210** en una laptop Windows de bajos recursos (4 GB RAM), respaldar bloques ordenados en **Google Drive** y preparar la base de datos para análisis automático con **Gemini + Google Sheets**.
+Sistema ligero para capturar video y audio en caja con una cámara **TP-Link Tapo C210** en una laptop Windows (4 GB RAM), respaldar bloques en **Google Drive** y analizar ventas con **Gemini + Google Sheets**.
 
 ## Estado del proyecto
 
 ### Fase 1: Captura automática + Respaldo en Google Drive (En producción)
-- **Grabación ultraligera (`TapoGrabador.exe`):** copia directa H.264 2K (`2304x1296`) + audio `AAC` usando `FFmpeg` (~39 MB RAM totales), sin recodificar video.
-- **Horarios:** Lunes a Viernes de `05:30` a `22:30`; Sábado y Domingo `24 horas`.
-- **Bloques continuos de 30 minutos:** nombrados con fecha y hora exacta de inicio y fin (`caja_YYYY-MM-DD_HH-mm-ss_a_HH-mm-ss.mp4`) para preservar la cronología de cada venta.
-- **Subida automática a Google Drive (`rclone`):** sube cada bloque terminado y sincroniza `indice_general.csv` + `indice_YYYY-MM-DD.csv`, eliminando copias locales después de 7 días solo cuando ya están confirmadas en Drive (`subido_drive = SI`).
-- **Panel y vista en vivo (`TapoPanel.exe`):** interfaz en español + modo directo en calidad ligera (`--live-lite`) para abrir en VLC desde las cuentas `samuel` y `Tienda`.
+- **Grabación (`TapoGrabador.exe`):** H.264 2K + `AAC` con `FFmpeg` (~39 MB RAM), sin recodificar.
+- **Horarios:** L-V `05:30–22:30`; Sáb y Dom `24 horas` (bloques de 30 min).
+- **Drive (`rclone`):** sube bloques, sincroniza `indice_general.csv` + `indice_YYYY-MM-DD.csv` y retiene 7 días.
+- **Panel (`TapoPanel.exe`):** WinForms en español + VLC (`--live` / `--live-lite`).
 
-### Fase 2: Extracción optimizada con Gemini 4 Hydrogen + Google Sheets (En producción)
-- **Google Sheet `Control_Negocio_IA`** dentro de `Grabaciones_Negocio/` con las 4 pestañas: `Movimientos_Caja`, `Catalogo_Detectado`, `Resumen_Diario` y `Videos_Procesados`.
-- **Zona ROI en caja (`[0.40, 0.02, 0.98, 0.57]`) y diagnóstico de audio (`fase2_analizador/motion_filter.py`):** escanea cada bloque con PyAV + Pillow midiendo movimiento exclusivamente en caja/balanza/cliente (ignorando reloj digital, estantes estáticos y mascotas en el piso) y descarta bloques vacíos (`SIN_MOVIMIENTO`, costo IA = 0).
-- **Flujo híbrido en 2 pasos con agrupación de 2 horas (`fase2_analizador/analyzer.py`):**
-  1. **Paso 1 (Audio agrupado):** concatena ventanas activas de bloques consecutivos (hasta 2 h o 30 min activos) en un MP3 ligero (`~25 tok/s`) y lo analiza en una sola llamada con **`gemini-4-hydrogen`** (`thinking: high`, prefijo estable para Implicit Caching).
-  2. **Paso 2 (Verificación visual quirúrgica):** solo cuando falta producto, monto, método de pago o hay movimiento ROI sostenido sin diálogo, envía un mini-clip MP4 720p acotado a `<= 55 s` (+20 s extra al final para captar pagos en caja) o fotos clave (`--visual-mode keyframes`) para confirmar la venta, leer Yape/Plin o descartar falsas alarmas.
-- **Soporte Free -> Paid + Flex / Batch (`fase2_analizador/gemini_client.py`):** usa por defecto la clave Free Tier (`GEMINI_FREE_API_KEY`), con detección inmediata de cuota diaria agotada (RPD) y respaldo automático a Paid Tier (`GEMINI_PAID_KEY_V2`) en modalidad **Flex (-50 % síncrono)** y **Batch API (-50 % asíncrono)**.
+### Fase 2: Analizador Audio-First + Multi-Modelo en OCI ARM (En producción)
+- **Google Sheet `Control_Negocio_IA`:** `Movimientos_Caja`, `Catalogo_Detectado`, `Resumen_Diario` y `Videos_Procesados`.
+- **Audio-First (`motion_filter.py`):** sin ROI; PyAV tolerante a paquetes corruptos, filtra micro-clips `< 1 min` y crea MP3 `16 kbps`.
+- **Flujo híbrido (`analyzer.py`):** Paso 1 agrupa `2 h` / `65 min` (`AUDIO_DIRECTO` si todo está claro); Paso 2 verifica dudas en lotes dinámicos (`<= 10 clips` / `360 s` / `9.5 MB`).
+- **Resiliencia (`gemini_client.py`):** rotación Free por modelo, `FASE2_FORCE_FREE_ONLY`, `Paid Flex` opcional, timeout `300 s`, reintentos `25 s + 180 s` y caché Paso 1.
 
 ## Archivos principales
-- `TapoCommon.cs` — Configuración, cálculo de horarios, estado y utilidades compartidas.
-- `TapoGrabador.cs` — Servicio en segundo plano (mutex global multiusuario, FFmpeg, anti-suspensión, rclone, retención 7 días).
-- `TapoPanel.cs` — Panel de control WinForms y lanzador directo en VLC (`--live` / `--live-lite`).
-- `config.example.json` — Plantilla de configuración Fase 1 (las claves reales viven fuera de Git en `config.json`).
-- `build.ps1` — Script de compilación y despliegue hacia `D:\Grabaciones_Negocio\_app`.
-- `fase2_analizador/` — Analizador automático Fase 2 en Python (`python3 -m fase2_analizador`). Ver [fase2_analizador/README.md](fase2_analizador/README.md).
-- `fase2_config.example.json` — Plantilla de configuración Fase 2 (la configuración real vive fuera de Git en `fase2_config.json`).
-- `tests/test_fase2.py` — Pruebas unitarias y de integración real para la Fase 2 (`25` tests).
-- `AGENTS.md` — Memoria técnica completa del proyecto para Antigravity.
+- `TapoCommon.cs`, `TapoGrabador.cs`, `TapoPanel.cs`, `config.example.json`, `build.ps1` — Fase 1 (Windows).
+- `fase2_analizador/` — Módulo Python Fase 2 (ver [fase2_analizador/README.md](fase2_analizador/README.md)).
+- `fase2_config.example.json` y `docs/SPEC_AUTOMATIZACION_FASE2.md` — Plantilla y spec de Fase 2.
+- `tests/` — Suite offline (`52` tests).
+- `AGENTS.md` — Memoria técnica del proyecto.
 
-## Compilación en Windows (Fase 1)
+## Ejecución rápida
 ```powershell
-.\build.ps1          # Solo compila TapoGrabador.exe y TapoPanel.exe
-.\build.ps1 -Deploy  # Compila y despliega a D:\Grabaciones_Negocio\_app
+.\build.ps1 -Deploy # Fase 1 (Windows)
 ```
-
-## Ejecución de Fase 2
 ```bash
-python3 -m fase2_analizador --list-only                     # Ver bloques pendientes sin descargar
-python3 -m fase2_analizador --dry-run --limit 4             # Inspeccionar ROI, audio y agrupación 2h
-python3 -m fase2_analizador --group-hours 2 --thinking high # Flujo híbrido agrupado en vivo
-python3 -m fase2_analizador --service-tier flex             # Respaldo Paid Tier con 50% descuento
-python3 -m fase2_analizador --service-tier batch            # Envío asíncrono Batch API (-50%)
+python3 -m fase2_analizador --dry-run --limit 4
+python3 -m fase2_analizador --run-cycle
+python3 -m fase2_analizador --watch
 ```
-
-## Cómo continuar desde Antigravity Web (celular) u otra PC
-1. Abre **[antigravity.google.com](https://antigravity.google.com)** (o Antigravity en otra PC) con tu cuenta de Google.
-2. Inicia una sesión remota / proyecto vinculado a este repositorio privado **`Business-ia-recorder`** en GitHub.
-3. Antigravity leerá automáticamente **`AGENTS.md`** y tendrá todo el contexto del sistema para ejecutar y afinar la Fase 2 sin necesidad de encender la laptop de la tienda.
