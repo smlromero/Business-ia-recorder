@@ -13,6 +13,28 @@ import av
 from PIL import Image, ImageDraw, ImageFont
 
 
+_AV_DECODE_ERRORS = tuple(
+    dict.fromkeys(
+        cls
+        for cls in (
+            getattr(av, "FFmpegError", None),
+            getattr(av, "AVError", None),
+            getattr(getattr(av, "error", None), "FFmpegError", None),
+            getattr(getattr(av, "error", None), "InvalidDataError", None),
+        )
+        if isinstance(cls, type) and issubclass(cls, BaseException)
+    )
+) or (OSError, ValueError)
+
+
+def _safe_decode_packet(packet: Any) -> List[Any]:
+    """Decodifica un paquete PyAV ignorando paquetes corruptos (InvalidDataError/FFmpegError)."""
+    try:
+        return list(packet.decode())
+    except _AV_DECODE_ERRORS:
+        return []
+
+
 @dataclass
 class AudioReport:
     has_stream: bool
@@ -93,23 +115,26 @@ def inspect_audio(video_path: str | Path) -> AudioReport:
         sum_sq = 0.0
         max_abs = 0
 
-        for packet in container.demux(a_stream):
-            if packet.dts is None:
-                continue
-            for frame in packet.decode():
-                for rframe in resampler.resample(frame):
-                    raw = bytes(rframe.planes[0])
-                    n = len(raw) // 2
-                    if n <= 0:
-                        continue
-                    samples = struct.unpack(f"<{n}h", raw)
-                    fmin = min(samples)
-                    fmax = max(samples)
-                    local_peak = max(abs(fmin), abs(fmax))
-                    if local_peak > max_abs:
-                        max_abs = local_peak
-                    sum_sq += sum(x * x for x in samples)
-                    total_samples += n
+        try:
+            for packet in container.demux(a_stream):
+                if packet.dts is None:
+                    continue
+                for frame in _safe_decode_packet(packet):
+                    for rframe in resampler.resample(frame):
+                        raw = bytes(rframe.planes[0])
+                        n = len(raw) // 2
+                        if n <= 0:
+                            continue
+                        samples = struct.unpack(f"<{n}h", raw)
+                        fmin = min(samples)
+                        fmax = max(samples)
+                        local_peak = max(abs(fmin), abs(fmax))
+                        if local_peak > max_abs:
+                            max_abs = local_peak
+                        sum_sq += sum(x * x for x in samples)
+                        total_samples += n
+        except _AV_DECODE_ERRORS:
+            pass
 
         if total_samples == 0:
             return AudioReport(
@@ -285,7 +310,7 @@ def compress_clip_for_api(
                 if pkt.dts is None:
                     continue
                 if pkt.stream.index == in_v.index:
-                    for frame in pkt.decode():
+                    for frame in _safe_decode_packet(pkt):
                         t = (
                             float(frame.pts * in_v.time_base)
                             if (frame.pts is not None and in_v.time_base)
@@ -304,7 +329,7 @@ def compress_clip_for_api(
                             if next_sample_t < t:
                                 next_sample_t = t + sample_interval
                 elif out_a is not None and resampler is not None:
-                    for frame in pkt.decode():
+                    for frame in _safe_decode_packet(pkt):
                         for rframe in resampler.resample(frame):
                             rframe.pts = audio_samples_pts
                             rframe.time_base = Fraction(1, 16000)
@@ -394,7 +419,7 @@ def extract_concat_audio(
                         if pkt.dts is None:
                             continue
                         stop_seg = False
-                        for fr in pkt.decode():
+                        for fr in _safe_decode_packet(pkt):
                             if fr.pts is not None and in_a.time_base:
                                 t = float(fr.pts * in_a.time_base)
                             else:
@@ -728,7 +753,7 @@ def _encode_concat_visual_batch_once(
                         if pkt.stream.index == in_v.index:
                             if video_done:
                                 continue
-                            for fr in pkt.decode():
+                            for fr in _safe_decode_packet(pkt):
                                 t = (
                                     float(fr.pts * in_v.time_base)
                                     if (fr.pts is not None and in_v.time_base)
@@ -755,7 +780,7 @@ def _encode_concat_visual_batch_once(
                                     if next_sample_t < t:
                                         next_sample_t = t + sample_interval
                         elif resampler is not None and out_a is not None and not audio_done:
-                            for fr in pkt.decode():
+                            for fr in _safe_decode_packet(pkt):
                                 t = (
                                     float(fr.pts * in_a.time_base)
                                     if (fr.pts is not None and in_a.time_base)

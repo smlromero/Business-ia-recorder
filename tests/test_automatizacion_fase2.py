@@ -559,5 +559,54 @@ class TestGoogleBackendResolution(unittest.TestCase):
             self.assertEqual(resolve_google_backend("google_api", missing), "google_api")
 
 
+
+class TestCorruptMediaResilience(unittest.TestCase):
+    def test_safe_decode_packet_ignores_av_error(self) -> None:
+        import av
+        from fase2_analizador.motion_filter import _safe_decode_packet
+
+        try:
+            err = av.error.InvalidDataError(1094995529, "Invalid data")
+        except TypeError:
+            err = getattr(av, "FFmpegError", OSError)(1094995529, "Invalid data")
+
+        class BadPacket:
+            def decode(self):
+                raise err
+
+        self.assertEqual(_safe_decode_packet(BadPacket()), [])
+
+    def test_inspect_audio_survives_corrupt_packet_without_crashing(self) -> None:
+        import av
+        from unittest.mock import MagicMock, patch
+        from fase2_analizador.motion_filter import inspect_audio
+
+        try:
+            err = av.error.InvalidDataError(1094995529, "Invalid data")
+        except TypeError:
+            err = getattr(av, "FFmpegError", OSError)(1094995529, "Invalid data")
+
+        class BadPacket:
+            dts = 1
+            def decode(self):
+                raise err
+
+        fake_stream = MagicMock()
+        fake_stream.type = "audio"
+        fake_stream.rate = 16000
+
+        fake_container = MagicMock()
+        fake_container.streams = [fake_stream]
+        fake_container.demux.return_value = [BadPacket()]
+        fake_container.__enter__.return_value = fake_container
+        fake_container.__exit__.return_value = False
+
+        with patch("fase2_analizador.motion_filter.av.open", return_value=fake_container):
+            rep = inspect_audio("/tmp/corrupt_1s.mp4")
+
+        self.assertTrue(rep.has_stream)
+        self.assertEqual(rep.status, "MUDO_CAMARA")
+        self.assertEqual(rep.max_abs, 0)
+
 if __name__ == "__main__":
     unittest.main()

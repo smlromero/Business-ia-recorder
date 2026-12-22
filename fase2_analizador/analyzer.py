@@ -1368,8 +1368,37 @@ def _run_orchestrated_cycle(
                             print(f"  [Capa 3] {row.archivo} alcanzó máximo de reintentos -> marcado ERROR_ARCHIVO.")
                         continue
 
+                    try:
+                        pv = _prepare_video(row, cfg, drive, work_dir, local_video=video_path)
+                    except Exception as prep_exc:
+                        count, exhausted = retry_store.record_failure(row.archivo)
+                        print(
+                            f"  [Capa 3] {row.archivo} falló preparación/decodificación "
+                            f"({count}/{retry_store.max_retries}): {prep_exc}"
+                        )
+                        if exhausted:
+                            now_str = datetime.now(tz_lima).strftime("%Y-%m-%d %H:%M:%S")
+                            sheets.record_processed_video(
+                                [
+                                    row.archivo,
+                                    row.fecha,
+                                    row.hora_inicio,
+                                    row.duracion_min,
+                                    0.0,
+                                    "ERROR",
+                                    0,
+                                    "CAPA3_PREPARACION",
+                                    now_str,
+                                    "ERROR_ARCHIVO",
+                                ]
+                            )
+                            print(
+                                f"  [Capa 3] {row.archivo} alcanzó máximo de reintentos -> marcado ERROR_ARCHIVO."
+                            )
+                        continue
+
                     retry_store.clear(row.archivo)
-                    ready_pvs.append(_prepare_video(row, cfg, drive, work_dir, local_video=video_path))
+                    ready_pvs.append(pv)
 
                 if not ready_pvs:
                     print("  [Ciclo] Ningún video del lote superó Capa 2/3 en este ciclo.")
@@ -1380,8 +1409,9 @@ def _run_orchestrated_cycle(
 
                 hybrid_ready: List[PreparedVideo] = []
                 try:
+                    min_dur_sec = max(0.0, float(getattr(cfg, "min_video_duration_min", 1.0)) * 60.0)
                     for pv in ready_pvs:
-                        if pv.duration_sec <= 0:
+                        if pv.duration_sec <= 0 or (min_dur_sec > 0 and pv.duration_sec < min_dur_sec):
                             _record_empty_video(pv, cfg, drive, sheets)
                         elif cfg.pipeline_mode == "video" or pv.audio.status != "OK":
                             catalog = _execute_group_with_503_retries(
