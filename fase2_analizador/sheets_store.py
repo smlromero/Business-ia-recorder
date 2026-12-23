@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -46,6 +47,31 @@ def _next_product_id(catalog: List[Dict[str, str]]) -> str:
     return f"PROD-{max_num + 1:04d}"
 
 
+def _parse_valid_sale_quantity(raw_qty: Any) -> Optional[float]:
+    """Devuelve cantidad positiva finita o `None` si es nula, no numérica o <= 0."""
+    if raw_qty is None or isinstance(raw_qty, bool):
+        return None
+    if isinstance(raw_qty, str) and not raw_qty.strip():
+        return None
+    try:
+        qty = float(raw_qty)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(qty) or qty <= 0.0:
+        return None
+    return qty
+
+
+def _format_sold_count(value: float) -> Any:
+    """Devuelve entero si es exacto o flotante redondeado a 3 decimales."""
+    rounded = round(max(0.0, float(value)), 3)
+    if rounded == 0.0:
+        return 0
+    if abs(rounded - round(rounded)) < 1e-6:
+        return int(round(rounded))
+    return rounded
+
+
 def plan_catalog_updates(
     existing_catalog: List[Dict[str, str]],
     detected_events: List[Dict[str, Any]],
@@ -75,15 +101,13 @@ def plan_catalog_updates(
 
         is_sale = tipo == "VENTA"
         monto = ev.get("monto_detectado")
-        try:
-            qty = float(ev.get("cantidad", 1) or 1)
-        except (TypeError, ValueError):
-            qty = 1.0
+        qty = _parse_valid_sale_quantity(ev.get("cantidad")) if is_sale else None
+        sale_units = qty if qty is not None else 0.0
         unit_price_str = ""
-        if is_sale and monto is not None and abs(qty - 1.0) < 1e-6:
+        if is_sale and monto is not None and qty is not None and abs(qty - 1.0) < 1e-6:
             try:
                 val = float(monto)
-                if val > 0:
+                if math.isfinite(val) and val > 0:
                     unit_price_str = f"{val:.2f}"
             except (TypeError, ValueError):
                 unit_price_str = ""
@@ -93,21 +117,24 @@ def plan_catalog_updates(
             item = snapshot[idx]
             if is_sale:
                 try:
-                    prev_count = int(float(item.get("veces_vendido", "0") or "0"))
-                except ValueError:
-                    prev_count = 0
-                item["veces_vendido"] = str(prev_count + 1)
+                    prev_count = float(item.get("veces_vendido", "0") or "0")
+                    if not math.isfinite(prev_count) or prev_count < 0:
+                        prev_count = 0.0
+                except (TypeError, ValueError):
+                    prev_count = 0.0
+                if sale_units > 0.0:
+                    item["veces_vendido"] = str(_format_sold_count(prev_count + sale_units))
                 if (
                     not item.get("precio_referencia")
                     and item.get("estado", "").upper() != "OFICIAL"
                     and unit_price_str
                 ):
                     item["precio_referencia"] = unit_price_str
-                if item.get("_row"):
+                if item.get("_row") and (sale_units > 0.0 or unit_price_str):
                     dirty_existing_indices.add(idx)
         else:
             new_id = _next_product_id(snapshot)
-            veces = 1 if is_sale else 0
+            veces = _format_sold_count(sale_units) if is_sale else 0
             new_item = {
                 "_row": "",
                 "id_producto": new_id,
@@ -144,6 +171,10 @@ def plan_catalog_updates(
                 precio_val = float(item["precio_referencia"])
             except ValueError:
                 precio_val = item["precio_referencia"]
+        try:
+            sold_cell = _format_sold_count(float(item["veces_vendido"] or "0"))
+        except (TypeError, ValueError):
+            sold_cell = 0
         existing_updates.append(
             {
                 "op": "write",
@@ -153,7 +184,7 @@ def plan_catalog_updates(
                         precio_val,
                         item["estado"],
                         item["primera_vez_visto"],
-                        int(float(item["veces_vendido"] or "0")),
+                        sold_cell,
                     ]
                 ],
             }
@@ -164,7 +195,10 @@ def plan_catalog_updates(
         key = normalize_product_key(str(row[1]))
         if key in by_key:
             item = snapshot[by_key[key]]
-            row[7] = int(float(item["veces_vendido"] or "0"))
+            try:
+                row[7] = _format_sold_count(float(item["veces_vendido"] or "0"))
+            except (TypeError, ValueError):
+                row[7] = 0
             if item.get("precio_referencia") and row[4] == "":
                 try:
                     row[4] = float(item["precio_referencia"])

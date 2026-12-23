@@ -54,6 +54,7 @@ from .prompt_builder import (
     AUDIO_STEP1_RESPONSE_SCHEMA,
     OPENAI_RESPONSE_SCHEMA,
     VISUAL_BATCH_RESPONSE_SCHEMA,
+    attach_event_uids,
     build_analysis_prompt,
     build_audio_group_user_prompt,
     build_static_system_prompt,
@@ -388,6 +389,7 @@ def _process_video_direct_clips(
             raw_events.append(ev)
 
     clean_events = deduplicate_overlap_events(raw_events)
+    clean_events = attach_event_uids(pv.row.archivo, pv.row.fecha, pv.row.hora_inicio, clean_events)
     movement_rows = _build_movement_rows(pv.row.archivo, pv.row.fecha, pv.row.hora_inicio, clean_events)
 
     now_str = datetime.now(ZoneInfo(cfg.timezone)).strftime("%Y-%m-%d %H:%M:%S")
@@ -925,6 +927,7 @@ def _process_hybrid_group(
 
     for pv in group:
         clean_ev = deduplicate_overlap_events(events_by_file.get(pv.row.archivo, []), window_sec=25.0)
+        clean_ev = attach_event_uids(pv.row.archivo, pv.row.fecha, pv.row.hora_inicio, clean_ev)
         movement_rows = _build_movement_rows(pv.row.archivo, pv.row.fecha, pv.row.hora_inicio, clean_ev)
         sheets.append_movements(movement_rows)
         catalog = sheets.upsert_catalog(catalog, clean_ev, pv.row.fecha)
@@ -1126,7 +1129,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Analizador automático de grabaciones Tapo C210 con Gemini 4 + Google Sheets.",
     )
     parser.add_argument("--config", help="Ruta al archivo JSON de configuración (por defecto fase2_config.json).")
-    parser.add_argument("--dry-run", action="store_true", help="Inspecciona Drive, Sheets, audio y movimiento ROI sin gastar Gemini API.")
+    parser.add_argument("--dry-run", action="store_true", help="Inspecciona Drive, Sheets y estado de audio sin gastar Gemini API.")
     parser.add_argument("--list-only", action="store_true", help="Solo lista videos pendientes según Drive y Sheets.")
     parser.add_argument("--file", dest="target_file", help="Nombre exacto del .mp4 (o varios separados por coma).")
     parser.add_argument("--from-time", dest="from_time", help="Procesar videos desde HH:MM:SS en adelante (ej. 06:30:00).")

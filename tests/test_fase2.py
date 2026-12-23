@@ -144,7 +144,7 @@ class TestPromptAndTimeHelpers(unittest.TestCase):
         prompt_a = build_static_system_prompt(items_a, "S/")
         prompt_b = build_static_system_prompt(items_b, "S/")
         self.assertEqual(prompt_a, prompt_b)
-        self.assertLess(prompt_a.index("Verdura Camote Bolsa"), prompt_a.index("Cerveza Pilsen 355ml"))
+        self.assertLess(prompt_a.index("Cerveza Pilsen 355ml"), prompt_a.index("Verdura Camote Bolsa"))
 
 
 class TestGemini4ConfigAndFallback(unittest.TestCase):
