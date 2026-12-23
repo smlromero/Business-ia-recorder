@@ -272,38 +272,38 @@ class TestFase3StockEngine(unittest.TestCase):
 
     def test_auto_mode_excludes_stockout_days_and_applies_trimmed_mean(self) -> None:
         now = datetime(2026, 6, 20, 12, 0, tzinfo=LIMA_TZ)
-        start = now - timedelta(days=15)
+        start = now - timedelta(days=14)
         _insert_product(
             self.conn, "PROD-0001", "Pilsen Callao 630ml",
             importancia="ALTA", lead_time_dias=1.0, margen_seguridad_dias=1.0,
             ventana_pedido_dias=3.0, stock_minimo_manual=1.0,
-            fecha_inicio_stock=start.isoformat(),
+            fecha_inicio_stock=start.replace(hour=8, minute=0).isoformat(),
         )
-        # Día 0 (hace 15 días): inventario inicial 100
+        # Día 0 (hace 14 días): inventario inicial 100 antes de la primera venta
         append_stock_movement(
             self.conn, id_producto="PROD-0001", tipo="INVENTARIO_INICIAL",
-            delta_unidades=100, creado_en=start.isoformat(),
+            delta_unidades=100, creado_en=start.replace(hour=8, minute=0).isoformat(),
         )
-        # 5 días válidos con ventas: [2, 2, 2, 2, 50] -> al recortar 2 y 50, media = 2.0/día
+        # 5 días válidos con ventas (offsets 0..4): [2, 2, 50, 2, 2]
         valid_sales = [2, 2, 50, 2, 2]
-        for offset, qty in enumerate(valid_sales, start=1):
+        for offset, qty in enumerate(valid_sales, start=0):
             ts = (start + timedelta(days=offset)).replace(hour=15, minute=0)
             append_stock_movement(
                 self.conn, id_producto="PROD-0001", tipo="VENTA_IA",
                 delta_unidades=-qty, creado_en=ts.isoformat(),
             )
-        # Día 6: ajuste que deja stock en 0 durante días 6..13 (8 días con quiebre excluidos)
-        day6 = (start + timedelta(days=6)).replace(hour=10, minute=0)
+        # Día 5: ajuste que deja stock en 0 durante días 5..12 (8 días con quiebre excluidos)
+        day5 = (start + timedelta(days=5)).replace(hour=10, minute=0)
         append_stock_movement(
             self.conn, id_producto="PROD-0001", tipo="AJUSTE_CONTEO",
-            delta_unidades=-42, creado_en=day6.isoformat(),
+            delta_unidades=-42, creado_en=day5.isoformat(),
         )
-        # Día 14 (ayer): reposición de 10 und -> 6to día válido con 0 ventas
+        # Día 13 (ayer): reposición de 10 und -> 6to día válido con 0 ventas
         # Muestras válidas finales: [0, 2, 2, 2, 2, 50] -> recortado [2, 2, 2, 2] = 2.0/día
-        day14 = (start + timedelta(days=14)).replace(hour=9, minute=0)
+        day13 = (start + timedelta(days=13)).replace(hour=9, minute=0)
         append_stock_movement(
             self.conn, id_producto="PROD-0001", tipo="INGRESO_COMPRA",
-            delta_unidades=10, creado_en=day14.isoformat(),
+            delta_unidades=10, creado_en=day13.isoformat(),
         )
         self.conn.commit()
 
@@ -319,19 +319,19 @@ class TestFase3StockEngine(unittest.TestCase):
 
     def test_auto_mode_uses_simple_mean_below_5_samples_and_safety_floor(self) -> None:
         now = datetime(2026, 6, 20, 12, 0, tzinfo=LIMA_TZ)
-        start = now - timedelta(days=15)
+        start = now - timedelta(days=14)
         _insert_product(
             self.conn, "PROD-0001", "Ron Cartavio 750ml",
             importancia="ALTA", lead_time_dias=1.0, margen_seguridad_dias=1.0,
             ventana_pedido_dias=3.0, stock_minimo_manual=5.0,
-            fecha_inicio_stock=start.isoformat(),
+            fecha_inicio_stock=start.replace(hour=8, minute=0).isoformat(),
         )
         append_stock_movement(
             self.conn, id_producto="PROD-0001", tipo="INVENTARIO_INICIAL",
-            delta_unidades=20, creado_en=start.isoformat(),
+            delta_unidades=20, creado_en=start.replace(hour=8, minute=0).isoformat(),
         )
-        # Quiebre en día 4 para dejar solo 4 días válidos (días 1..3 + día 14)
-        for offset, qty in ((1, 1), (2, 1), (3, 4)):
+        # Quiebre en día 3 para dejar solo 4 días válidos (días 0..2 + día 13)
+        for offset, qty in ((0, 1), (1, 1), (2, 4)):
             ts = (start + timedelta(days=offset)).replace(hour=18, minute=0)
             append_stock_movement(
                 self.conn, id_producto="PROD-0001", tipo="VENTA_IA",
@@ -339,12 +339,12 @@ class TestFase3StockEngine(unittest.TestCase):
             )
         append_stock_movement(
             self.conn, id_producto="PROD-0001", tipo="MERMA",
-            delta_unidades=-14, creado_en=(start + timedelta(days=4)).replace(hour=11, minute=0).isoformat(),
+            delta_unidades=-14, creado_en=(start + timedelta(days=3)).replace(hour=11, minute=0).isoformat(),
         )
-        # Día 14: repone 5 unidades (piso seguridad = 5 -> fuerza Q1 aunque cobertura = 5 / 1.5 = 3.33 > 2.0)
+        # Día 13 (ayer): repone 5 unidades (piso seguridad = 5 -> fuerza Q1 aunque cobertura = 5 / 1.5 = 3.33 > 2.0)
         append_stock_movement(
             self.conn, id_producto="PROD-0001", tipo="INGRESO_COMPRA",
-            delta_unidades=5, creado_en=(start + timedelta(days=14)).replace(hour=12, minute=0).isoformat(),
+            delta_unidades=5, creado_en=(start + timedelta(days=13)).replace(hour=12, minute=0).isoformat(),
         )
         self.conn.commit()
 
@@ -352,7 +352,7 @@ class TestFase3StockEngine(unittest.TestCase):
         ev = report.evaluaciones[0]
         self.assertEqual(ev.modo_calculo, "AUTO")
         self.assertFalse(ev.recorte_aplicado)
-        self.assertEqual(ev.dias_validos_demanda, 4)  # días 1,2,3,14 -> ventas [1,1,4,0]
+        self.assertEqual(ev.dias_validos_demanda, 4)  # días 0,1,2,13 -> ventas [1,1,4,0]
         self.assertAlmostEqual(ev.venta_diaria_efectiva, 1.5, places=4)
         self.assertTrue(ev.piso_seguridad_activo)
         self.assertEqual(ev.cuadrante_actual, "Q1")
@@ -370,21 +370,28 @@ class TestFase3StockEngine(unittest.TestCase):
             self.conn, id_producto="PROD-0001", tipo="INVENTARIO_INICIAL",
             delta_unidades=30, creado_en=start.astimezone(timezone.utc).isoformat(timespec="seconds"),
         )
+        # Primera venta dentro de la ventana cerrada (2026-06-10 15:00 Lima)
+        prior_sale_utc = datetime(2026, 6, 10, 15, 0, 0, tzinfo=LIMA_TZ).astimezone(timezone.utc)
+        append_stock_movement(
+            self.conn, id_producto="PROD-0001", tipo="VENTA_IA",
+            delta_unidades=-13, creado_en=prior_sale_utc.isoformat(timespec="seconds"),
+        )
         # Venta nocturna del día 2026-06-19 23:30 Lima guardada como 2026-06-20T04:30:00+00:00
         night_sale_utc = datetime(2026, 6, 20, 4, 30, 0, tzinfo=timezone.utc)
         self.assertEqual(parse_aware_datetime(night_sale_utc.isoformat(), LIMA_TZ).date().isoformat(), "2026-06-19")
         append_stock_movement(
             self.conn, id_producto="PROD-0001", tipo="VENTA_IA",
-            delta_unidades=-15, creado_en=night_sale_utc.isoformat(timespec="seconds"),
+            delta_unidades=-13, creado_en=night_sale_utc.isoformat(timespec="seconds"),
         )
         self.conn.commit()
 
-        # Si se hubiera agrupado por UTC (2026-06-20), hoy se ignoraría y la venta diaria sería 0 (MANUAL).
-        # Agrupando correctamente en Lima (2026-06-19), entra en la ventana cerrada y opera en AUTO.
+        # Si se hubiera agrupado por UTC (2026-06-20), quedaría fuera de la ventana cerrada y la única venta
+        # restante sería recortada a 0.0 (MANUAL). Agrupando en Lima (2026-06-19), quedan [0]*13 + [13, 13] -> 1.0 (AUTO).
         report = evaluate_inventory(self.conn, self.cfg, adapter=None, chat_id=None, now=now)
         ev = report.evaluaciones[0]
         self.assertEqual(ev.modo_calculo, "AUTO")
-        self.assertGreater(ev.venta_diaria_efectiva, 0.0)
+        self.assertTrue(ev.recorte_aplicado)
+        self.assertAlmostEqual(ev.venta_diaria_efectiva, 1.0, places=4)
 
     def test_q1_alert_cooldown_stockout_break_and_return_to_normal(self) -> None:
         t0 = datetime(2026, 6, 20, 10, 0, tzinfo=LIMA_TZ)
