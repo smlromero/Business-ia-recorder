@@ -23,7 +23,16 @@
     "palabras_pago_externo": ["yape", "transferencia", "credito", "personal"],
     "solo_free": true,
     "api_key_env": "GEMINI_FREE_API_KEY",
-    "modelo_ocr": "CONFIGURABLE_GEMINI_MULTIMODAL"
+    "modelo_ocr": "CONFIGURABLE_GEMINI_MULTIMODAL",
+    "modelos_ocr_free": [
+      "gemini-3.8-flash",
+      "gemini-3.6-flash",
+      "gemini-4-helium",
+      "gemini-4-hydrogen",
+      "gemini-3.5-flash-lite"
+    ],
+    "comprobantes_dir": "data/comprobantes",
+    "max_imagen_mb": 10.0
   },
   "chat_ia": {
     "modelo_consultas": "CONFIGURABLE_GEMINI_FAST",

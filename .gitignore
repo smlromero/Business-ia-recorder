@@ -40,10 +40,14 @@ estado_actual.json
 stop.signal
 *.lock
 
-# Fase 3 (SQLite, configuracion y variables)
+# Fase 3 (SQLite, comprobantes, configuracion y variables)
 fase3_config.json
 *.env
+data/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+*.db
+*.db-wal
+*.db-shm
 .venv/

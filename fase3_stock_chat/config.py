@@ -18,11 +18,19 @@ _FORBIDDEN_SECRET_KEYS = frozenset(
         "gemini_free_api_key",
         "gemini_paid_key_v2",
         "telegram_bot_token",
+        "telegram_admin_chat_id",
         "bot_token",
         "credentials",
         "client_secret",
         "private_key",
     }
+)
+DEFAULT_FREE_OCR_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-helium",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
 )
 _SUPPORTED_CHANNELS = frozenset({"telegram", "whatsapp"})
 _TRUTHY = frozenset({"1", "true", "yes", "si", "on"})
@@ -59,6 +67,9 @@ class ReceiptSettings:
     solo_free: bool = True
     api_key_env: str = "GEMINI_FREE_API_KEY"
     modelo_ocr: str = "CONFIGURABLE_GEMINI_MULTIMODAL"
+    modelos_ocr_free: List[str] = field(default_factory=lambda: list(DEFAULT_FREE_OCR_MODELS))
+    comprobantes_dir: str = "data/comprobantes"
+    max_imagen_mb: float = 10.0
 
 
 @dataclass
@@ -189,14 +200,40 @@ def validate_phase3_config(cfg: Phase3Config) -> Phase3Config:
         if str(word).strip()
     ]
     cfg.boletas.solo_free = bool(cfg.boletas.solo_free)
+    if not cfg.boletas.solo_free:
+        raise ValueError(
+            "Configuración inválida en 'boletas': Fase 3 opera estrictamente en modo solo_free=True."
+        )
     cfg.boletas.api_key_env = _validate_api_key_env_name(
         cfg.boletas.api_key_env,
         solo_free=cfg.boletas.solo_free,
         section_name="boletas",
     )
     cfg.boletas.modelo_ocr = str(cfg.boletas.modelo_ocr or "").strip()
+    raw_models = cfg.boletas.modelos_ocr_free or []
+    if not isinstance(raw_models, list):
+        raise ValueError("'boletas.modelos_ocr_free' debe ser una lista de nombres de modelo.")
+    normalized_models: List[str] = []
+    for item in raw_models:
+        cleaned = str(item or "").strip()
+        if not cleaned or cleaned.upper().startswith("CONFIGURABLE_"):
+            continue
+        if cleaned not in normalized_models:
+            normalized_models.append(cleaned)
+    cfg.boletas.modelos_ocr_free = normalized_models or list(DEFAULT_FREE_OCR_MODELS)
+
+    cfg.boletas.comprobantes_dir = str(cfg.boletas.comprobantes_dir or "").strip()
+    if not cfg.boletas.comprobantes_dir:
+        raise ValueError("'boletas.comprobantes_dir' no puede estar vacío.")
+    cfg.boletas.max_imagen_mb = float(cfg.boletas.max_imagen_mb)
+    if cfg.boletas.max_imagen_mb <= 0.0:
+        raise ValueError("'boletas.max_imagen_mb' debe ser mayor a 0.")
 
     cfg.chat_ia.solo_free = bool(cfg.chat_ia.solo_free)
+    if not cfg.chat_ia.solo_free:
+        raise ValueError(
+            "Configuración inválida en 'chat_ia': Fase 3 opera estrictamente en modo solo_free=True."
+        )
     cfg.chat_ia.api_key_env = _validate_api_key_env_name(
         cfg.chat_ia.api_key_env,
         solo_free=cfg.chat_ia.solo_free,
@@ -271,6 +308,14 @@ def load_phase3_config(config_path: Optional[Union[str, Path]] = None) -> Phase3
     env_ocr = os.environ.get("FASE3_MODELO_OCR", "").strip()
     if env_ocr:
         cfg.boletas.modelo_ocr = env_ocr
+
+    env_ocr_models = os.environ.get("FASE3_MODELOS_OCR_FREE", "").strip()
+    if env_ocr_models:
+        cfg.boletas.modelos_ocr_free = [m.strip() for m in env_ocr_models.split(",") if m.strip()]
+
+    env_receipts_dir = os.environ.get("FASE3_COMPROBANTES_DIR", "").strip()
+    if env_receipts_dir:
+        cfg.boletas.comprobantes_dir = env_receipts_dir
 
     env_chat_model = os.environ.get("FASE3_MODELO_CONSULTAS", "").strip()
     if env_chat_model:

@@ -40,9 +40,12 @@ El modulo nuevo vive aislado (`fase3_stock_chat/`) para no depender de como se o
         |  (lee y escribe transacciones)
 [fase3_stock_chat/]
   |-- stock_engine.py       (Kardex + Eisenhower + arranque en frio + anti-spam)
-  |-- receipt_service.py    (OCR Gemini + 3 candados + conciliacion EGRESO_CAJA)
-  |-- analytics_service.py  (funciones deterministicas para consultas / tool calling)
-  |-- chat_router.py        (comandos, callbacks, whitelist, flujo conversacional)
+  |-- gemini_free.py        (OCR multimodal estrictamente Free-only + reset diario LA)
+  |-- receipts.py           (boletas: SHA-256 + 3 candados + alias_proveedor + Deshacer)
+  |-- reconciliation.py     (conciliacion movil +/- 24 h contra EGRESO_CAJA)
+  |-- commands.py           (whitelist ADMIN, comandos deterministicos, callbacks, 2 pasos)
+  |-- runner.py / __main__.py (CLI --check y bucle continuo con SIGINT/SIGTERM)
+  |-- analytics_service.py  (Fase 3.3 futura: consultas / tool calling)
   |-- messaging/
         |-- base.py         (interfaz MessagingAdapter + DTOs + plantillas)
         |-- telegram.py     (v1: Bot API long polling)
@@ -89,7 +92,7 @@ Catalogo maestro de productos (evolucion de `Catalogo_Detectado`).
 | `categoria` | `TEXT` | Ej. `Gaseosas`, `Cervezas`, `Abarrotes`, `Granel`. |
 | `presentacion` | `TEXT` | Ej. `500ml`, `Lata 355ml`, `Bolsa`. |
 | `precio_venta_ref` | `REAL` | Precio de venta unitario referencial (`S/`). |
-| `costo_unitario_ref` | `REAL` | Ultimo costo unitario de compra obtenido de boleta (`S/`). |
+| `costo_unitario_ref` | `REAL` | Ultimo costo unitario total desembolsado de compra con IGV incluido obtenido de boleta (`S/`). Si `precios_incluyen_igv = false`, se prorratea `monto_total` entre unidades. |
 | `estado` | `TEXT NOT NULL` | `AUTO_DETECTADO`, `OFICIAL`, `INACTIVO`. |
 | `controla_stock` | `INTEGER NOT NULL DEFAULT 0` | `1` = entra a Matriz Eisenhower; `0` = excluido (ej. `Granel`/`Verdura`/`Fruta` sin peso exacto). |
 | `importancia` | `TEXT NOT NULL DEFAULT 'BAJA'` | Eje Y de Eisenhower: `ALTA` o `BAJA`. |
@@ -166,6 +169,10 @@ Registro de boletas/facturas enviadas por chat.
 - `estado_conciliacion` (`TEXT NOT NULL`: `PENDIENTE_CONCILIAR_CAJA`, `CONCILIADO`, `AMBIGUO_CAJA`, `PAGO_EXTERNO_O_CREDITO`, `NO_APLICA`)
 - `egreso_evento_id` (`INTEGER FK -> eventos_caja(id)`, nullable)
 - `hash_imagen` (`TEXT NOT NULL`)
+- `ruta_imagen_local` (`TEXT`, ruta segura construida solo desde `<hash_imagen>.<ext>`)
+- `caption_texto` (`TEXT`, texto original recibido junto a la foto)
+- `cargado_en` (`TEXT`, ISO-8601 *aware* del envio de la boleta; base de expiracion 24 h)
+- `motivo_pendiente` (`TEXT`, detalle legible de cola OCR o candados fallidos)
 - `canal_origen` (`TEXT`)
 - `usuario_id` (`TEXT`)
 - `creado_en` (`TEXT NOT NULL`)
@@ -187,7 +194,7 @@ Control de cuadrante y anti-spam.
 ### 4.8 `usuarios_autorizados`, `interacciones_pendientes` y `estado_sistema`
 - `usuarios_autorizados`: `canal`, `usuario_externo_id`, `nombre`, `rol` (`ADMIN`, `OPERADOR`, `SOLO_LECTURA`), `activo`. PK `(canal, usuario_externo_id)`.
 - `interacciones_pendientes`: `token` (`TEXT PK` corto), `tipo` (`CONFIRMAR_BOLETA`, `DESHACER_BOLETA`, `PEDIDO_EN_CAMINO`, `POSPONER_ALERTA`, `MICRO_VERIF`, `ELEGIR_EGRESO`, `CORREGIR_STOCK`), `payload_json`, `expira_en`, `resuelto` (`INTEGER DEFAULT 0`).
-- `estado_sistema`: `clave` (`TEXT PK`), `valor` (`TEXT NOT NULL`), `actualizado_en` (`TEXT NOT NULL`). Persiste metadatos operativos entre reinicios: `q3_ultimo_digest_en` (ultimo envio del resumen agrupado Q3) y `pedido_desde:<id_producto>` (marca temporal exacta de `PEDIDO_EN_CAMINO` para detectar `INGRESO_COMPRA` posterior).
+- `estado_sistema`: `clave` (`TEXT PK`), `valor` (`TEXT NOT NULL`), `actualizado_en` (`TEXT NOT NULL`). Persiste metadatos operativos entre reinicios: `q3_ultimo_digest_en` (ultimo envio del resumen agrupado Q3), `pedido_desde:<id_producto>` (marca temporal exacta de `PEDIDO_EN_CAMINO` para detectar `INGRESO_COMPRA` posterior), `telegram_update_offset` (ultimo `update_id` procesado) y `esperando_conteo:<canal>:<chat_id>:<user_id>` (token pendiente del flujo de 2 pasos de `Corregir`).
 
 *(Indices recomendados: `movimientos_stock(id_producto, creado_en)`, `eventos_caja(fecha, tipo_movimiento)`, `eventos_caja(estado_conciliacion)`, `comprobantes_compra(hash_imagen)`, `comprobantes_compra(estado_conciliacion)`.)*
 
@@ -257,11 +264,11 @@ Cuando un producto `ALTA` se aproxima al limite entre Q2 y Q1 (`AUTO`: `dias_cob
    - Cabecera: `ruc_proveedor`, `razon_social`, `serie_numero`, `fecha_emision`, `moneda`, `subtotal`, `igv`, `monto_total`, `precios_incluyen_igv` (boolean).
    - Items: `texto_crudo`, `id_producto_sugerido`, `cantidad_bulto`, `factor_conversion_sugerido`, `unidades_totales`, `precio_linea`, `precio_unitario_neto`.
 4. **Python** evalua los **3 candados de auto-confirmacion** (sin delegar validaciones al LLM):
-   - **Candado 1 (Aritmetico):** la suma de `precio_linea` (o `subtotal + igv` si la factura desglosa IGV) coincide con `monto_total` dentro de `tolerancia_redondeo` (default: `S/ 0.20`).
+   - **Candado 1 (Aritmetico):** exige `precios_incluyen_igv` como booleano estricto (`true`/`false`), rechaza `bool`/`NaN`/`inf` en montos y cantidades, y verifica que la suma de `precio_linea` (o `subtotal + igv` si la factura desglosa IGV) coincida con `monto_total` dentro de `tolerancia_redondeo` (default: `S/ 0.20`).
    - **Candado 2 (Catalogo y factor conocidos):** el 100% de las lineas coincide con un `alias_proveedor` ya aprobado manualmente (`id_producto` + `factor_conversion`).
    - **Candado 3 (Anti-duplicado):** `(ruc_proveedor, serie_numero)` y `hash_imagen` no existen previamente en `comprobantes_compra` (ignorando `RECHAZADO`/`REVERTIDO`).
 5. **Resultado:**
-   - **Si pasan los 3 candados:** guarda `estado_stock = 'AUTO_CONFIRMADO'`, inserta `INGRESO_COMPRA` por cada linea en una sola transaccion SQLite, actualiza `costo_unitario_ref` y envia aviso corto con boton `Deshacer`. (`Deshacer` inserta movimientos `REVERSION` y pasa el comprobante a `REVERTIDO`.)
+   - **Si pasan los 3 candados:** guarda `estado_stock = 'AUTO_CONFIRMADO'`, inserta `INGRESO_COMPRA` por cada linea en una sola transaccion SQLite, actualiza `costo_unitario_ref` (costo total desembolsado con IGV incluido por unidad; prorrateando `monto_total` si `precios_incluyen_igv = false`) y envia aviso corto con boton `Deshacer`. (`Deshacer` inserta movimientos `REVERSION`, pasa el comprobante a `REVERTIDO` / `NO_APLICA` y, si estaba `CONCILIADO`, libera el `EGRESO_CAJA` vinculado a `estado_conciliacion = 'PENDIENTE'`.)
    - **Si falla cualquier candado:** guarda `estado_stock = 'PENDIENTE_CONFIRMAR'`, muestra que candado fallo con botones `Confirmar`, `Corregir`, `Cancelar`. Al confirmar un item nuevo o su factor de empaque, se guarda en `alias_proveedor` para futuros comprobantes.
 
 ### 6.3 Conciliacion asincrona con `EGRESO_CAJA` (no bloqueante)
@@ -366,7 +373,16 @@ class MessagingAdapter(Protocol):
     "palabras_pago_externo": ["yape", "transferencia", "credito", "personal"],
     "solo_free": true,
     "api_key_env": "GEMINI_FREE_API_KEY",
-    "modelo_ocr": "CONFIGURABLE_GEMINI_MULTIMODAL"
+    "modelo_ocr": "CONFIGURABLE_GEMINI_MULTIMODAL",
+    "modelos_ocr_free": [
+      "gemini-3.8-flash",
+      "gemini-3.6-flash",
+      "gemini-4-helium",
+      "gemini-4-hydrogen",
+      "gemini-3.5-flash-lite"
+    ],
+    "comprobantes_dir": "data/comprobantes",
+    "max_imagen_mb": 10.0
   },
   "chat_ia": {
     "modelo_consultas": "CONFIGURABLE_GEMINI_FAST",

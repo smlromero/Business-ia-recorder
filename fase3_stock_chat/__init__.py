@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from .commands import SYSTEM_KEY_AWAITING_COUNT_PREFIX, handle_incoming_event
 from .config import (
     BackupSettings,
     ChatAiSettings,
+    DEFAULT_FREE_OCR_MODELS,
     Phase3Config,
     ReceiptSettings,
     StockSettings,
@@ -14,6 +16,19 @@ from .config import (
     validate_phase3_config,
 )
 from .db import backup_database, configure_connection, init_db, open_connection
+from .gemini_free import (
+    FreeGeminiError,
+    FreeOcrResult,
+    FreeOcrUnavailableError,
+    FreeOnlyCircuitBreaker,
+    FreeOnlyPolicyError,
+    detect_image_mime,
+    extract_receipt_ocr_free,
+    get_free_ocr_circuit_breaker,
+    resolve_free_ocr_models,
+    resolve_pacific_timezone,
+    sanitize_gemini_secrets,
+)
 from .ledger import (
     EventIngestionResult,
     ResolvedProduct,
@@ -27,7 +42,10 @@ from .ledger import (
     resolve_product,
 )
 from .messaging import (
+    ADMIN_USER_ENV_VARS,
+    DEFAULT_ADMIN_ROLES,
     MAX_ACTION_TOKEN_BYTES,
+    SYSTEM_KEY_TELEGRAM_OFFSET,
     TEMPLATE_AMBIGUOUS_RECONCILIATION,
     TEMPLATE_Q1_CRITICAL_STOCK,
     TEMPLATE_Q3_STOCK_DIGEST,
@@ -36,7 +54,34 @@ from .messaging import (
     ActionButton,
     IncomingEvent,
     MessagingAdapter,
+    TelegramAdapter,
+    TelegramApiError,
+    bootstrap_admin_users,
+    build_inline_keyboard,
+    check_user_authorization,
+    render_telegram_template,
+    resolve_admin_user_ids_from_env,
+    sanitize_telegram_secrets,
 )
+from .receipts import (
+    ReceiptActionResult,
+    ReceiptProcessResult,
+    ThreeLocksResult,
+    evaluate_three_locks,
+    has_external_payment_keyword,
+    process_incoming_receipt,
+    reprocess_pending_ocr_receipts,
+    resolve_receipt_action_token,
+)
+from .reconciliation import (
+    AmbiguousResolutionResult,
+    ReconciliationOutcome,
+    ReconciliationSweepReport,
+    reconcile_pending_receipts,
+    reconcile_receipt,
+    resolve_ambiguous_reconciliation_token,
+)
+from .runner import run_preflight_check
 from .seed_loader import SeedImportResult, import_seed_products, load_seed_records
 from .stock_engine import (
     MIN_AUTO_DEMAND_WINDOW_DAYS,
@@ -60,16 +105,25 @@ from .stock_engine import (
     resolve_timezone,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
+    "ADMIN_USER_ENV_VARS",
     "ActionButton",
+    "AmbiguousResolutionResult",
     "BackupSettings",
     "ChatAiSettings",
+    "DEFAULT_ADMIN_ROLES",
+    "DEFAULT_FREE_OCR_MODELS",
     "DailyDemandStats",
     "EvaluationReport",
     "EventIngestionResult",
+    "FreeGeminiError",
+    "FreeOcrResult",
+    "FreeOcrUnavailableError",
+    "FreeOnlyCircuitBreaker",
+    "FreeOnlyPolicyError",
     "IncomingEvent",
     "MAX_ACTION_TOKEN_BYTES",
     "MIN_AUTO_DEMAND_WINDOW_DAYS",
@@ -77,10 +131,16 @@ __all__ = [
     "MessagingAdapter",
     "Phase3Config",
     "ProductEvaluation",
+    "ReceiptActionResult",
+    "ReceiptProcessResult",
     "ReceiptSettings",
+    "ReconciliationOutcome",
+    "ReconciliationSweepReport",
     "ResolvedProduct",
+    "SYSTEM_KEY_AWAITING_COUNT_PREFIX",
     "SYSTEM_KEY_ORDER_SINCE_PREFIX",
     "SYSTEM_KEY_Q3_LAST_DIGEST",
+    "SYSTEM_KEY_TELEGRAM_OFFSET",
     "SeedImportResult",
     "ShoppingListItem",
     "StockSettings",
@@ -89,18 +149,30 @@ __all__ = [
     "TEMPLATE_Q3_STOCK_DIGEST",
     "TEMPLATE_RECEIPT_REMINDER",
     "TEMPLATE_STOCK_MICRO_VERIF",
+    "TelegramAdapter",
+    "TelegramApiError",
+    "ThreeLocksResult",
     "TokenResolutionResult",
     "append_stock_movement",
     "backup_database",
+    "bootstrap_admin_users",
     "build_event_uid",
+    "build_inline_keyboard",
+    "check_user_authorization",
     "classify_eisenhower",
     "compute_trimmed_daily_demand",
     "configure_connection",
+    "detect_image_mime",
     "evaluate_inventory",
+    "evaluate_three_locks",
+    "extract_receipt_ocr_free",
     "format_aware_iso",
     "get_controlled_stocks",
     "get_current_stock",
+    "get_free_ocr_circuit_breaker",
     "get_shopping_list",
+    "handle_incoming_event",
+    "has_external_payment_keyword",
     "import_seed_products",
     "ingest_cash_event",
     "ingest_cash_events_batch",
@@ -110,11 +182,24 @@ __all__ = [
     "normalize_product_key",
     "open_connection",
     "parse_aware_datetime",
+    "process_incoming_receipt",
+    "reconcile_pending_receipts",
+    "reconcile_receipt",
+    "render_telegram_template",
+    "reprocess_pending_ocr_receipts",
+    "resolve_admin_user_ids_from_env",
     "resolve_alert_chat_id",
+    "resolve_ambiguous_reconciliation_token",
     "resolve_default_config_path",
+    "resolve_free_ocr_models",
     "resolve_gemini_free_api_key",
     "resolve_interaction_token",
+    "resolve_pacific_timezone",
     "resolve_product",
+    "resolve_receipt_action_token",
     "resolve_timezone",
+    "run_preflight_check",
+    "sanitize_gemini_secrets",
+    "sanitize_telegram_secrets",
     "validate_phase3_config",
 ]
