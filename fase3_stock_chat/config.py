@@ -89,10 +89,16 @@ class ChatAiSettings:
 
 @dataclass
 class BackupSettings:
-    """Parámetros de respaldo diario de SQLite."""
+    """Parámetros de respaldo diario local y remoto (rclone) de SQLite."""
 
+    local_dir: str = "data/backups"
     drive_folder: str = "Backups_Fase3_DB"
-    retencion_dias: int = 30
+    rclone_remote: str = ""
+    rclone_folder: str = "Backups_Fase3_DB"
+    retencion_dias: int = 14
+    min_keep_backups: int = 3
+    compress_gzip: bool = False
+    rclone_timeout_sec: int = 120
 
 
 @dataclass
@@ -275,8 +281,14 @@ def validate_phase3_config(cfg: Phase3Config) -> Phase3Config:
             raise ValueError(f"'chat_ia.{attr}' debe estar entre {low} y {high} (recibido: {int_val}).")
         setattr(cfg.chat_ia, attr, int_val)
 
-    cfg.backup.drive_folder = str(cfg.backup.drive_folder or "Backups_Fase3_DB").strip()
+    cfg.backup.local_dir = str(cfg.backup.local_dir or "data/backups").strip() or "data/backups"
+    cfg.backup.drive_folder = str(cfg.backup.drive_folder or "Backups_Fase3_DB").strip() or "Backups_Fase3_DB"
+    cfg.backup.rclone_remote = str(cfg.backup.rclone_remote or "").strip()
+    cfg.backup.rclone_folder = str(cfg.backup.rclone_folder or cfg.backup.drive_folder or "Backups_Fase3_DB").strip()
     cfg.backup.retencion_dias = max(1, int(cfg.backup.retencion_dias))
+    cfg.backup.min_keep_backups = max(1, int(cfg.backup.min_keep_backups))
+    cfg.backup.compress_gzip = bool(cfg.backup.compress_gzip)
+    cfg.backup.rclone_timeout_sec = max(5, int(cfg.backup.rclone_timeout_sec))
     return cfg
 
 
@@ -314,6 +326,13 @@ def load_phase3_config(config_path: Optional[Union[str, Path]] = None) -> Phase3
                 if not isinstance(raw[sec_name], dict):
                     raise ValueError(f"La sección '{sec_name}' debe ser un objeto JSON.")
                 _apply_section_values(sec_obj, raw[sec_name], sec_name)
+                if (
+                    sec_name == "backup"
+                    and "drive_folder" in raw[sec_name]
+                    and "rclone_folder" not in raw[sec_name]
+                    and raw[sec_name].get("drive_folder") is not None
+                ):
+                    cfg.backup.rclone_folder = str(raw[sec_name]["drive_folder"]).strip()
 
     env_db = os.environ.get("FASE3_DB_PATH", "").strip()
     if env_db:
@@ -362,6 +381,33 @@ def load_phase3_config(config_path: Optional[Union[str, Path]] = None) -> Phase3
     env_max_rounds = os.environ.get("FASE3_MAX_TOOL_ROUNDS", "").strip()
     if env_max_rounds:
         cfg.chat_ia.max_tool_rounds = int(env_max_rounds)
+
+    env_backup_local = os.environ.get("FASE3_BACKUP_LOCAL_DIR", "").strip()
+    if env_backup_local:
+        cfg.backup.local_dir = env_backup_local
+    env_backup_drive_folder = os.environ.get("FASE3_BACKUP_DRIVE_FOLDER", "").strip()
+    if env_backup_drive_folder:
+        cfg.backup.drive_folder = env_backup_drive_folder
+        if not os.environ.get("FASE3_BACKUP_RCLONE_FOLDER", "").strip():
+            cfg.backup.rclone_folder = env_backup_drive_folder
+    env_backup_remote = os.environ.get("FASE3_BACKUP_RCLONE_REMOTE", "").strip()
+    if env_backup_remote:
+        cfg.backup.rclone_remote = env_backup_remote
+    env_backup_folder = os.environ.get("FASE3_BACKUP_RCLONE_FOLDER", "").strip()
+    if env_backup_folder:
+        cfg.backup.rclone_folder = env_backup_folder
+    env_backup_ret = os.environ.get("FASE3_BACKUP_RETENCION_DIAS", "").strip()
+    if env_backup_ret:
+        cfg.backup.retencion_dias = int(env_backup_ret)
+    env_backup_keep = os.environ.get("FASE3_BACKUP_MIN_KEEP", "").strip()
+    if env_backup_keep:
+        cfg.backup.min_keep_backups = int(env_backup_keep)
+    env_backup_gz = os.environ.get("FASE3_BACKUP_COMPRESS_GZIP", "").strip()
+    if env_backup_gz:
+        cfg.backup.compress_gzip = _parse_bool_env(env_backup_gz, "FASE3_BACKUP_COMPRESS_GZIP")
+    env_backup_timeout = os.environ.get("FASE3_BACKUP_RCLONE_TIMEOUT_SEC", "").strip()
+    if env_backup_timeout:
+        cfg.backup.rclone_timeout_sec = int(env_backup_timeout)
 
     return validate_phase3_config(cfg)
 

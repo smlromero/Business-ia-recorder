@@ -55,6 +55,8 @@ class AnalyzerConfig:
     logs_dir: str = "logs"
     min_video_duration_min: float = 1.0
     temp_dir: str = ""
+    sqlite_bridge_enabled: bool = False
+    sqlite_db_path: str = "data/negocio.db"
 
 
 _KEY_MAP = {
@@ -103,6 +105,8 @@ _KEY_MAP = {
     "logsDir": "logs_dir",
     "minVideoDurationMin": "min_video_duration_min",
     "tempDir": "temp_dir",
+    "sqliteBridgeEnabled": "sqlite_bridge_enabled",
+    "sqliteDbPath": "sqlite_db_path",
 }
 
 
@@ -194,6 +198,16 @@ def load_config(
     elif env_ff in ("0", "false", "no", "off"):
         cfg.force_free_only = False
 
+    env_bridge = os.environ.get("FASE2_SQLITE_BRIDGE_ENABLED", "").strip().lower()
+    if env_bridge in ("1", "true", "yes", "si", "on"):
+        cfg.sqlite_bridge_enabled = True
+    elif env_bridge in ("0", "false", "no", "off"):
+        cfg.sqlite_bridge_enabled = False
+
+    env_sqlite_db = os.environ.get("FASE2_SQLITE_DB_PATH", "").strip()
+    if env_sqlite_db:
+        cfg.sqlite_db_path = env_sqlite_db
+
     if cli_overrides:
         for attr_name, val in cli_overrides.items():
             if val is not None and hasattr(cfg, attr_name):
@@ -269,5 +283,7 @@ def load_config(
     cfg.min_file_age_sec = max(0, int(cfg.min_file_age_sec))
     cfg.max_file_retries = max(1, int(cfg.max_file_retries))
     cfg.logs_dir = str(cfg.logs_dir or "logs").strip()
+    cfg.sqlite_bridge_enabled = bool(cfg.sqlite_bridge_enabled)
+    cfg.sqlite_db_path = str(cfg.sqlite_db_path or "data/negocio.db").strip() or "data/negocio.db"
 
     return cfg

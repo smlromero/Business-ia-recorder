@@ -223,11 +223,11 @@ END;
 
 
 def configure_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
-    """Aplica los PRAGMAs obligatorios de WAL, integridad referencial y timeout."""
+    """Aplica los PRAGMAs obligatorios de timeout, WAL e integridad referencial."""
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA busy_timeout = 5000;")
     return conn
 
 

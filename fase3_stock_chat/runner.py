@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Optional, Sequence
 
+from .backup import run_backup
 from .commands import handle_incoming_event
 from .config import Phase3Config, load_phase3_config
 from .db import init_db, open_connection
@@ -73,6 +74,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Valida configuración Free-only y esquema SQLite sin salir a red.",
     )
     parser.add_argument(
+        "--backup",
+        action="store_true",
+        help="Genera respaldo atómico WAL-safe de SQLite y opcionalmente lo sube vía rclone.",
+    )
+    parser.add_argument(
+        "--no-upload",
+        action="store_true",
+        help="Con --backup, realiza únicamente el respaldo local sin ejecutar rclone.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Con --backup, muestra el plan sin crear, borrar ni subir archivos.",
+    )
+    parser.add_argument(
         "--once",
         action="store_true",
         help="Ejecuta un único ciclo de evaluación, conciliación y polling.",
@@ -92,6 +108,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.check:
         return run_preflight_check(cfg, db_path=target_db)
+
+    if args.backup:
+        res = run_backup(
+            cfg,
+            db_path=target_db,
+            no_upload=bool(args.no_upload),
+            dry_run=bool(args.dry_run),
+        )
+        if res.ok:
+            print(
+                f"Backup Fase 3 OK (dry_run={res.dry_run}): archivo={res.backup_path}, "
+                f"podados_local={len(res.local_pruned)}, destino_remoto={res.remote_destination or '(omitido)'}"
+            )
+            return 0
+        print(f"Backup Fase 3 ERROR: {res.error}")
+        return 1
 
     stop_event = threading.Event()
 

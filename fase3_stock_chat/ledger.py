@@ -407,7 +407,7 @@ def ingest_cash_event(
                 notas = _append_quantity_review_note(notas)
                 requiere_revision_cantidad = True
                 stock_aplicado = 0
-            elif resolved is not None and resolved.controla_stock and resolved.estado != "INACTIVO":
+            elif resolved is not None and resolved.estado == "OFICIAL" and resolved.controla_stock:
                 delta_to_apply = -qty_parsed
                 stock_aplicado = 1
             else:

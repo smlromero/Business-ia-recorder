@@ -44,6 +44,7 @@ stop.signal
 fase3_config.json
 *.env
 data/
+data/backups/
 data/*.db
 data/*.db-wal
 data/*.db-shm

@@ -452,3 +452,27 @@ Todos los modulos deben cubrirse con pruebas unitarias automatizadas (`tests/tes
 3. **Lista inicial de productos (`controla_stock = 1`, `importancia = 'ALTA'`):** sin lista fija en esta spec; se cargara despues desde archivo semilla externo (CSV/JSON) o desde `Catalogo_Detectado` / comando de chat.
 4. **Acceso en Telegram:** unicamente cuenta `ADMIN` mediante ID numerico de Telegram (en variables de entorno / SQLite, nunca en Git). Tabla `usuarios_autorizados` preparada para sumar `OPERADOR` o `SOLO_LECTURA` mas adelante.
 5. **Claves Gemini para Fase 3:** solo cuota Free (`GEMINI_FREE_API_KEY`, rotacion multi-modelo Free, sin fallback pago a `GEMINI_PAID_KEY_V2`). Ante agotamiento de RPD o `503` persistente, consultas libres avisan sin gastar y boletas quedan en cola (`PENDIENTE_OCR`) o para carga manual.
+
+---
+
+## 12. Puente Fase 2 -> SQLite (*opt-in*) y backup rotativo
+
+### 12.1 Puente *opt-in* (`fase2_analizador/sqlite_bridge.py`)
+- **Activacion explicita:** desactivado por defecto (`sqliteBridgeEnabled: false` / `FASE2_SQLITE_BRIDGE_ENABLED=false`). Cuando esta en `false`, Fase 2 no importa `fase3_stock_chat` ni abre/crea `negocio.db`.
+- **Ruta estable:** `sqliteDbPath` (`data/negocio.db` por defecto, override `FASE2_SQLITE_DB_PATH`). Las rutas relativas se resuelven contra la raiz del repositorio.
+- **Reutilizacion y `evento_uid`:** reutiliza `fase3_stock_chat/db.py` y `ledger.py` preservando el `evento_uid` (incluido `occurrence_index`) calculado por `attach_event_uids`, sin filtrarlo a Google Sheets.
+- **Aislamiento y cero locks en I/O:** se ejecuta despues de guardar en Google Sheets y Drive, con transacciones cortas y `conn.close()` en `finally`. Si SQLite falla (`database is locked`, ruta sin permisos, etc.), registra log de error sin revertir Sheets ni detener `--watch`.
+- **Reglas de dominio:** solo productos `OFICIAL` con `controla_stock = 1` descuentan stock en `VENTA_IA`; `INGRESO_MERCADERIA` nunca suma stock; `EGRESO_CAJA` entra en `PENDIENTE`; cantidades invalidas conservan la `VENTA` con `[REVISAR_CANTIDAD]` y `stock_aplicado = 0`; productos nuevos (con nombre no vacio) se insertan unicamente como `AUTO_DETECTADO` sin sobrescribir `OFICIAL`, `controla_stock` ni umbrales manuales.
+
+### 12.2 Backup rotativo WAL-safe (`fase3_stock_chat/backup.py`)
+- **CLI:** `python3 -m fase3_stock_chat --backup` (soporta `--no-upload` y `--dry-run`).
+- **Atomicidad:** usa `backup_database()` hacia un archivo `.tmp` dentro de `data/backups/`, valida `PRAGMA integrity_check` (descomprimiendo a temporal si `compress_gzip = true`), y solo entonces renombra a `negocio_YYYYMMDD_HHMMSSZ.db[.gz]`. Ante cualquier fallo elimina el `.tmp` sin tocar backups previos.
+- **Retencion local:** aplica sobre `negocio_YYYYMMDD_HHMMSSZ.db[.gz]`, protege siempre el snapshot recien creado y conserva al menos `min_keep_backups` (default `3`) copias mas recientes aunque superen `retencion_dias` (default `14`). `min_keep_backups` aplica unicamente al almacen local.
+- **Subida y retencion remota (`rclone`):** si `rclone_remote` esta configurado (o `FASE3_BACKUP_RCLONE_REMOTE`), copia unicamente el archivo recien creado con `rclone copy <archivo_snapshot> <remote:carpeta>` (`shell=False`, timeout configurable) validando que exista una subcarpeta no vacia (rechaza raices `remote:` / `remote:/`). Solo si `rclone copy` termina con codigo `0` y `retencion_dias >= 1`, ejecuta `rclone delete <destino> --min-age <N>d --include "negocio_*.db" --include "negocio_*.db.gz" --max-depth 1`.
+- **Plantillas de despliegue (`deploy/`):** `fase3-backup.service` y `fase3-backup.timer` se entregan solo como ejemplo (programados a las `09:15 UTC` / `04:15 America/Lima`, fuera de `03:20–03:45`).
+
+### 12.3 Restauracion segura (manual)
+1. Detener temporalmente el bot y el puente si estan activos.
+2. Copiar el respaldo elegido a un archivo temporal (descomprimir con `gzip -dc` si es `.db.gz`).
+3. Ejecutar `PRAGMA integrity_check;` sobre el temporal y verificar que devuelva `ok`.
+4. Respaldar el `negocio.db` actual como `.bak` y reemplazarlo atomicamente con el archivo verificado (eliminando `-wal`/`-shm` antiguos si corresponden).
