@@ -67,8 +67,10 @@ PRAGMA busy_timeout = 5000;
 
 Para evitar redisenos al limpiar `fase2_analizador/`, la Fase 3 solo exige cuatro reglas en la frontera de ingestion:
 
-1. **Idempotencia (`evento_uid`):** cada evento generado por Fase 2 debe incluir un identificador unico estable (ej. hash de `archivo_video + tipo_movimiento + abs_start_sec + producto_key + monto`), de modo que reprocesar un video no duplique ventas ni descuente stock dos veces.
-2. **Descuento por `cantidad` real:** toda `VENTA` se contabiliza multiplicando por el campo `cantidad` extraido (no sumando `+1` por transaccion como ocurria en el conteo heredado de `sheets_store.py`). Si `cantidad` llega nula o `<= 0`, se marca para revision y no descuenta automaticamente.
+1. **Idempotencia (`evento_uid`):** cada evento generado por Fase 2 debe incluir un identificador unico estable (`ev_<sha256[:32]>`, normalizando `-0.0` a `0`) construido sobre:
+   `v1|{archivo_norm}|{fecha}|{tipo_movimiento}|{ancla_tiempo}|{producto_key}|{cantidad_norm}|{monto_norm}|{occurrence_index}`
+   donde `ancla_tiempo` es `sec:{segundos}` (o `hms:{HH:MM:SS}` como respaldo). De este modo, reprocesar un video no duplica ventas ni descuenta stock dos veces.
+2. **Descuento por `cantidad` real:** toda `VENTA` se contabiliza multiplicando por el campo `cantidad` extraido (no sumando `+1` por transaccion como ocurria en el conteo heredado de `sheets_store.py`). Si `cantidad` llega nula, `<= 0` o invalida, se conserva `tipo_movimiento = 'VENTA'` (para no perder `monto_detectado` en totales de ventas), queda con `stock_aplicado = 0` y se marca `[REVISAR_CANTIDAD]` en `notas` sin descontar stock. Si una `VENTA` tiene `cantidad > 0` pero el producto no existe en `productos`, esta `INACTIVO` o tiene `controla_stock = 0`, se guarda igualmente como `VENTA` con `stock_aplicado = 0` y sin movimiento en `movimientos_stock`.
 3. **Prioridad de catalogo `OFICIAL`:** al serializar el catalogo para el prompt de analisis (limite de 250 items), los productos `OFICIAL` deben ordenarse antes que los `AUTO_DETECTADO` para evitar que entradas provisionales desplacen productos activos.
 4. **Regla de `INGRESO_MERCADERIA`:** el evento `INGRESO_MERCADERIA` detectado por la camara **no suma stock**. Se almacena en `eventos_caja` solo como registro de auditoria y puede emitir un recordatorio breve en el chat (*"Se detecto llegada de mercaderia a las HH:MM. Envia foto de la boleta cuando puedas"*).
 
@@ -137,7 +139,7 @@ Espejo estructurado de eventos provenientes de la Fase 2.
 - `creado_en` (`TEXT NOT NULL`)
 
 ### 4.5 `movimientos_stock` (Kardex append-only)
-El stock actual de un producto **siempre** se calcula como `SELECT COALESCE(SUM(delta_unidades), 0) FROM movimientos_stock WHERE id_producto = ?`. Nunca se sobrescribe ni se borran filas (las correcciones o reversiones insertan filas compensatorias).
+El stock actual de un producto **siempre** se calcula como `SELECT COALESCE(SUM(delta_unidades), 0) FROM movimientos_stock WHERE id_producto = ?`. Nunca se sobrescribe ni se borran filas (las correcciones o reversiones insertan filas compensatorias); esta invariante se protege a nivel SQLite mediante triggers `BEFORE UPDATE` y `BEFORE DELETE`.
 
 - `id` (`INTEGER PK`)
 - `id_producto` (`TEXT NOT NULL FK -> productos`)
@@ -159,15 +161,15 @@ Registro de boletas/facturas enviadas por chat.
 - `fecha_emision` (`TEXT`)
 - `moneda` (`TEXT DEFAULT 'PEN'`)
 - `monto_total` (`REAL`)
-- `items_json` (`TEXT NOT NULL`, detalle extraido + conversiones aplicadas)
-- `estado_stock` (`TEXT NOT NULL`: `PENDIENTE_CONFIRMAR`, `AUTO_CONFIRMADO`, `CONFIRMADO_MANUAL`, `REVERTIDO`, `RECHAZADO`)
+- `items_json` (`TEXT NOT NULL DEFAULT '[]'`, detalle extraido + conversiones aplicadas)
+- `estado_stock` (`TEXT NOT NULL`: `PENDIENTE_OCR`, `PENDIENTE_CONFIRMAR`, `AUTO_CONFIRMADO`, `CONFIRMADO_MANUAL`, `REVERTIDO`, `RECHAZADO`)
 - `estado_conciliacion` (`TEXT NOT NULL`: `PENDIENTE_CONCILIAR_CAJA`, `CONCILIADO`, `AMBIGUO_CAJA`, `PAGO_EXTERNO_O_CREDITO`, `NO_APLICA`)
 - `egreso_evento_id` (`INTEGER FK -> eventos_caja(id)`, nullable)
 - `hash_imagen` (`TEXT NOT NULL`)
 - `canal_origen` (`TEXT`)
 - `usuario_id` (`TEXT`)
 - `creado_en` (`TEXT NOT NULL`)
-- Indice unico parcial cuando `ruc_proveedor` y `serie_numero` no esten vacios (evitar duplicados).
+- Indice unico parcial sobre `(ruc_proveedor, serie_numero)` cuando ambos no esten vacios y `estado_stock IN ('AUTO_CONFIRMADO', 'CONFIRMADO_MANUAL')`, permitiendo registrar intentos duplicados en `PENDIENTE_CONFIRMAR` segun el Candado 3.
 
 ### 4.7 `estado_alertas`
 Control de cuadrante y anti-spam.

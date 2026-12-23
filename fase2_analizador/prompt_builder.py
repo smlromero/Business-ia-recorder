@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections import Counter
+import hashlib
+import math
 import re
 import unicodedata
 from typing import Any, Dict, List, Optional
@@ -279,12 +282,25 @@ def format_video_minute_range(clip_offset_sec: float, seg_ini: float, seg_fin: f
     return f"{m1:02d}:{s1:02d}-{m2:02d}:{s2:02d}"
 
 
+def _catalog_status_priority(estado: str) -> int:
+    return 0 if str(estado or "").strip().upper() == "OFICIAL" else 1
+
+
 def _format_catalog_block(catalog_items: List[Dict[str, str]]) -> str:
     if not catalog_items:
         return "(Catálogo vacío por ahora: estandariza cada producto nuevo siguiendo 'Categoría + Marca + Presentación')."
+    eligible = [
+        item
+        for item in catalog_items
+        if str(item.get("nombre_estandar", "")).strip()
+        and str(item.get("estado", "")).strip().upper() != "INACTIVO"
+    ]
+    if not eligible:
+        return "(Catálogo vacío por ahora)."
     ordered = sorted(
-        catalog_items,
+        eligible,
         key=lambda x: (
+            _catalog_status_priority(str(x.get("estado", ""))),
             str(x.get("id_producto", "")).strip(),
             normalize_product_key(str(x.get("nombre_estandar", ""))),
         ),
@@ -292,8 +308,6 @@ def _format_catalog_block(catalog_items: List[Dict[str, str]]) -> str:
     lines = []
     for item in ordered[:250]:
         nombre = str(item.get("nombre_estandar", "")).strip()
-        if not nombre:
-            continue
         cat = str(item.get("categoria", "")).strip()
         pres = str(item.get("presentacion", "")).strip()
         precio = str(item.get("precio_referencia", "")).strip()
@@ -591,3 +605,135 @@ def deduplicate_overlap_events(events: List[Dict[str, Any]], window_sec: float =
                 kept[matched_idx] = ev
 
     return kept
+
+
+def _parse_canonical_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return 0.0 if parsed == 0.0 else parsed
+
+
+def _format_canonical_decimal(value: Any, decimals: int) -> str:
+    parsed = _parse_canonical_float(value)
+    if parsed is None:
+        return "null"
+    rounded = round(parsed, decimals)
+    if abs(rounded) < 0.5 * (10 ** (-decimals)) or rounded == 0.0:
+        rounded = 0.0
+    return f"{rounded:.{decimals}f}"
+
+
+def _build_event_uid_base_key(
+    *,
+    archivo_video: str,
+    fecha: str,
+    tipo_movimiento: str,
+    hora: str = "",
+    producto: str = "",
+    cantidad: Any = None,
+    monto_detectado: Any = None,
+    abs_start_sec: Any = None,
+) -> str:
+    raw_file = str(archivo_video or "").strip()
+    archivo_norm = re.split(r"[\\/]", raw_file)[-1].lower() if raw_file else ""
+    fecha_norm = str(fecha or "").strip()
+    tipo_norm = str(tipo_movimiento or "").strip().upper()
+
+    parsed_sec = _parse_canonical_float(abs_start_sec)
+    if parsed_sec is not None:
+        sec_int = int(round(parsed_sec))
+        if sec_int == 0:
+            sec_int = 0
+        anchor = f"sec:{sec_int}"
+    else:
+        anchor = f"hms:{str(hora or '').strip()}"
+
+    producto_key = normalize_product_key(str(producto or ""))
+    cantidad_norm = _format_canonical_decimal(cantidad, 3)
+    monto_norm = _format_canonical_decimal(monto_detectado, 2)
+    return (
+        f"v1|{archivo_norm}|{fecha_norm}|{tipo_norm}|{anchor}|"
+        f"{producto_key}|{cantidad_norm}|{monto_norm}"
+    )
+
+
+def compute_event_uid(
+    *,
+    archivo_video: str,
+    fecha: str,
+    tipo_movimiento: str,
+    hora: str = "",
+    producto: str = "",
+    cantidad: Any = None,
+    monto_detectado: Any = None,
+    abs_start_sec: Any = None,
+    occurrence_index: int = 0,
+) -> str:
+    """Genera un `evento_uid` estable e idempotente compartido con Fase 3."""
+    base_key = _build_event_uid_base_key(
+        archivo_video=archivo_video,
+        fecha=fecha,
+        tipo_movimiento=tipo_movimiento,
+        hora=hora,
+        producto=producto,
+        cantidad=cantidad,
+        monto_detectado=monto_detectado,
+        abs_start_sec=abs_start_sec,
+    )
+    occ = max(0, int(occurrence_index))
+    canonical = f"{base_key}|{occ}"
+    return "ev_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
+def attach_event_uids(
+    archivo: str,
+    fecha: str,
+    hora_inicio_bloque: str,
+    events: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Adjunta `evento_uid` estable a cada evento limpio sin alterar las columnas de Sheets."""
+    counts: Counter[str] = Counter()
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        offset_sec = float(ev.get("_clip_offset_sec", 0.0) or 0.0)
+        seg_ini = float(ev.get("segundo_en_clip", 0) or 0.0)
+        abs_start = ev.get("_abs_start_sec")
+        hora_exacta = compute_exact_time(
+            hora_inicio_bloque,
+            offset_sec,
+            seg_ini,
+            str(ev.get("hora_reloj_camara", "")),
+        )
+        base_key = _build_event_uid_base_key(
+            archivo_video=archivo,
+            fecha=fecha,
+            tipo_movimiento=str(ev.get("tipo_movimiento", "REVISAR")),
+            hora=hora_exacta,
+            producto=str(ev.get("producto", "")),
+            cantidad=ev.get("cantidad"),
+            monto_detectado=ev.get("monto_detectado"),
+            abs_start_sec=abs_start,
+        )
+        occ_idx = counts[base_key]
+        counts[base_key] += 1
+        ev["evento_uid"] = compute_event_uid(
+            archivo_video=archivo,
+            fecha=fecha,
+            tipo_movimiento=str(ev.get("tipo_movimiento", "REVISAR")),
+            hora=hora_exacta,
+            producto=str(ev.get("producto", "")),
+            cantidad=ev.get("cantidad"),
+            monto_detectado=ev.get("monto_detectado"),
+            abs_start_sec=abs_start,
+            occurrence_index=occ_idx,
+        )
+    return events

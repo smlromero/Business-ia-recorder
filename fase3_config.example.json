@@ -1,0 +1,34 @@
+{
+  "db_path": "data/negocio.db",
+  "channel": "telegram",
+  "timezone": "America/Lima",
+  "currency": "PEN",
+  "stock": {
+    "min_dias_historial_auto": 14,
+    "ventana_demanda_dias": 28,
+    "alert_cooldown_horas": 24,
+    "micro_verif_cooldown_dias": 7,
+    "q3_digest_hora": "21:00",
+    "q3_digest_cadencia_horas": 48,
+    "check_interval_min": 60
+  },
+  "boletas": {
+    "tolerancia_redondeo_soles": 0.20,
+    "tolerancia_egreso_soles": 1.00,
+    "ventana_conciliacion_horas": 24,
+    "expiracion_conciliacion_horas": 24,
+    "palabras_pago_externo": ["yape", "transferencia", "credito", "personal"],
+    "solo_free": true,
+    "api_key_env": "GEMINI_FREE_API_KEY",
+    "modelo_ocr": "CONFIGURABLE_GEMINI_MULTIMODAL"
+  },
+  "chat_ia": {
+    "modelo_consultas": "CONFIGURABLE_GEMINI_FAST",
+    "solo_free": true,
+    "api_key_env": "GEMINI_FREE_API_KEY"
+  },
+  "backup": {
+    "drive_folder": "Backups_Fase3_DB",
+    "retencion_dias": 30
+  }
+}
