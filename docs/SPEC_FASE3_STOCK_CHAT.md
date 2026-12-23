@@ -1,7 +1,7 @@
 # SPEC Fase 3 - Inventario (Matriz de Eisenhower), Boletas y Chat Desacoplado
 
 **Proyecto:** `Negocio-IA` (integrado con `DRIVE-grabador` via `docs/CONTRATO_ARCHIVOS.md`)
-**Estado:** Borrador v1.0 (pendiente de confirmar parametros operativos antes de Fase 3.0)
+**Estado:** v1.1 - Lista para Fase 3.0 (parametros operativos confirmados)
 **Canal inicial:** Telegram (Bot API en modo *long polling*) con adaptador preparado para migrar a WhatsApp Cloud API.
 **Almacenamiento principal:** SQLite local (espejo unidireccional de solo lectura en Google Sheets `Control_Negocio_IA`).
 
@@ -249,7 +249,7 @@ Cuando un producto `ALTA` se aproxima al limite entre Q2 y Q1 (ej. dentro de un 
 ### 6.2 Flujo de ingreso por foto de boleta / factura
 1. Usuario autorizado envia imagen (opcional: texto adicional con proveedor o medio de pago).
 2. El sistema calcula `hash_imagen` (SHA-256) y valida si la imagen ya fue procesada.
-3. Llama al cliente Gemini multimodal (modelo configurable en `fase3_config.json`, respetando fallback existente) entregando la imagen + lista de productos `OFICIAL` + `alias_proveedor` conocidos, pidiendo JSON estructurado:
+3. Llama al cliente Gemini multimodal **solo con cuota Free** (`GEMINI_FREE_API_KEY`, rotacion multi-modelo Free, sin fallback pago) entregando la imagen + lista de productos `OFICIAL` + `alias_proveedor` conocidos, pidiendo JSON estructurado. Si la cuota se agota o hay `503` persistente, la foto queda guardada en cola (`PENDIENTE_OCR`) para reprocesar tras reinicio de cuota o permitir carga manual:
    - Cabecera: `ruc_proveedor`, `razon_social`, `serie_numero`, `fecha_emision`, `moneda`, `subtotal`, `igv`, `monto_total`, `precios_incluyen_igv` (boolean).
    - Items: `texto_crudo`, `id_producto_sugerido`, `cantidad_bulto`, `factor_conversion_sugerido`, `unidades_totales`, `precio_linea`, `precio_unitario_neto`.
 4. **Python** evalua los **3 candados de auto-confirmacion** (sin delegar validaciones al LLM):
@@ -269,7 +269,8 @@ La conciliacion **no bloquea** la carga de stock y corre en dos momentos:
 - Buscar `EGRESO_CAJA` con `estado_conciliacion = 'PENDIENTE'` dentro de `+/- 24h` (configurable) de `fecha_emision` / carga, tal que `abs(monto_detectado - monto_total) <= tolerancia_egreso` (default: `S/ 1.00`, priorizando coincidencia exacta).
 - **1 coincidencia clara:** enlazar `egreso_evento_id`, marcar ambos como `CONCILIADO` y notificar de forma concisa (*"Conciliado con egreso de caja de las HH:MM"*).
 - **2+ coincidencias:** marcar `AMBIGUO_CAJA` y pedir seleccion manual por chat (mostrando hora y notas de cada egreso).
-- **0 coincidencias:** mantener `PENDIENTE_CONCILIAR_CAJA`; tras un barrido de cierre (ej. cierre de tienda + margen para latencia de Fase 2), pasar a `PAGO_EXTERNO_O_CREDITO`.
+- **Cierre inmediato por texto:** si el mensaje de la foto contiene palabra clave de pago externo (`yape`, `transferencia`, `credito`, `personal`, configurable), marcar directo como `PAGO_EXTERNO_O_CREDITO` sin esperar video.
+- **0 coincidencias:** mantener `PENDIENTE_CONCILIAR_CAJA` durante una ventana movil de `24 h` desde la carga de la boleta (`expiracion_conciliacion_horas`); al cumplirse sin egreso coincidente, pasar a `PAGO_EXTERNO_O_CREDITO`.
 - **Invariante contable:** `PAGO_EXTERNO_O_CREDITO` actualiza stock y costos, pero **no modifica** el calculo de caja fisica (`Ventas - Egresos de caja`).
 
 ---
@@ -285,6 +286,7 @@ La conciliacion **no bloquea** la carga de stock y corre en dos momentos:
   - `comparativa_periodos(fecha_base, fecha_comp)`
   - `resumen_caja_y_compras(fecha_inicio, fecha_fin)` (separa `EGRESO_CAJA` de `PAGO_EXTERNO_O_CREDITO`)
 - **Frescura visible:** toda respuesta numerica de ventas debe incluir la marca de agua de datos (*"Actualizado hasta bloque HH:MM"*).
+- **Solo cuota Free:** usa `GEMINI_FREE_API_KEY` con rotacion multi-modelo Free y sin fallback pago. Si la cuota diaria se agota o persiste `503`, responde avisando la falta de cuota mientras los comandos deterministicos (`/stock`, `/compras`, `/ingreso`, `/ajuste`, `/merma`, `/pendientes`) siguen operativos.
 
 ---
 
@@ -353,11 +355,16 @@ class MessagingAdapter(Protocol):
     "tolerancia_redondeo_soles": 0.20,
     "tolerancia_egreso_soles": 1.00,
     "ventana_conciliacion_horas": 24,
-    "hora_barrido_externo": "23:30",
+    "expiracion_conciliacion_horas": 24,
+    "palabras_pago_externo": ["yape", "transferencia", "credito", "personal"],
+    "solo_free": true,
+    "api_key_env": "GEMINI_FREE_API_KEY",
     "modelo_ocr": "CONFIGURABLE_GEMINI_MULTIMODAL"
   },
   "chat_ia": {
-    "modelo_consultas": "CONFIGURABLE_GEMINI_FAST"
+    "modelo_consultas": "CONFIGURABLE_GEMINI_FAST",
+    "solo_free": true,
+    "api_key_env": "GEMINI_FREE_API_KEY"
   },
   "backup": {
     "drive_folder": "Backups_Fase3_DB",
@@ -402,10 +409,10 @@ Todos los modulos deben cubrirse con pruebas unitarias automatizadas (`tests/tes
 
 ---
 
-## 11. Parametros operativos a confirmar antes de Fase 3.0
+## 11. Parametros operativos confirmados (v1.1)
 
-1. Horario comercial de apertura/cierre (referencia actual en `AGENTS.md`: Lun-Vie `05:30-22:30`, Sab-Dom `24h`) para barrido `PAGO_EXTERNO_O_CREDITO` y chequeos de silencio de Fase 2.
-2. Frecuencia deseada del resumen agrupado **Q3** (diaria al cierre o cada 48h).
-3. Lista inicial (10-20 productos envasados) marcados como `controla_stock = 1` e `importancia = 'ALTA'` con su `stock_minimo_manual` y `lead_time_dias`.
-4. ID de usuario de Telegram autorizado (`ADMIN`) y si habra un segundo operador (`OPERADOR` / `SOLO_LECTURA`).
-5. Que variables de entorno de Gemini reutilizara `fase3_stock_chat/` para OCR de boletas y *function calling* de consultas.
+1. **Expiracion a `PAGO_EXTERNO_O_CREDITO`:** ventana movil de `24 h` desde que se envia la foto de la boleta + cierre inmediato si el texto incluye `yape`, `transferencia`, `credito` o `personal`.
+2. **Resumen agrupado Q3:** cada `48 h` a las `21:00` (solo se envia si existen productos en Q3; `/compras` siempre disponible en vivo).
+3. **Lista inicial de productos (`controla_stock = 1`, `importancia = 'ALTA'`):** sin lista fija en esta spec; se cargara despues desde archivo semilla externo (CSV/JSON) o desde `Catalogo_Detectado` / comando de chat.
+4. **Acceso en Telegram:** unicamente cuenta `ADMIN` mediante ID numerico de Telegram (en variables de entorno / SQLite, nunca en Git). Tabla `usuarios_autorizados` preparada para sumar `OPERADOR` o `SOLO_LECTURA` mas adelante.
+5. **Claves Gemini para Fase 3:** solo cuota Free (`GEMINI_FREE_API_KEY`, rotacion multi-modelo Free, sin fallback pago a `GEMINI_PAID_KEY_V2`). Ante agotamiento de RPD o `503` persistente, consultas libres avisan sin gastar y boletas quedan en cola (`PENDIENTE_OCR`) o para carga manual.
