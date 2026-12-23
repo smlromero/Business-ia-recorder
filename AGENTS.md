@@ -1,6 +1,7 @@
 # AGENTS.md - Negocio-IA (Fase 2 y Fase 3)
 
 ## 1. Reglas obligatorias
+- **Principios innegociables:** leer y respetar `docs/constitution.md` antes de proponer cambios de arquitectura, logica o specs.
 - Responder siempre en **espanol claro y natural**.
 - **Antes de cada llamada a herramienta que pida permiso** (terminal/shell, escritura fuera del repo, etc.), explicar primero en mensaje visible que permiso se solicita y para que sirve, en espanol sencillo.
 - Nunca subir ni exponer credenciales (`fase2_config.json`, `fase3_config.json`, `*.env`, `rclone.conf`, `client_secret*.json`, tokens, `*.db`).

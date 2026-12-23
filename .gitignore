@@ -46,3 +46,4 @@ fase3_config.json
 data/*.db
 data/*.db-wal
 data/*.db-shm
+.venv/
