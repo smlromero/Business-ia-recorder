@@ -62,11 +62,15 @@ def sanitize_gemini_secrets(text: str, api_key: Optional[str] = None) -> str:
     return _API_KEY_PATTERN_RE.sub("[REDACTED_KEY]", cleaned)
 
 
-def _resolve_pacific_tz() -> tzinfo:
+def resolve_pacific_timezone() -> tzinfo:
+    """Resuelve la zona horaria real `America/Los_Angeles` (respeta horario PST/PDT)."""
     try:
         return ZoneInfo("America/Los_Angeles")
     except ZoneInfoNotFoundError:
         return timezone(timedelta(hours=-8), name="America/Los_Angeles")
+
+
+_resolve_pacific_tz = resolve_pacific_timezone
 
 
 def resolve_free_ocr_models(settings: ReceiptSettings) -> List[str]:

@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 _REQUIRED_TABLES = (
     "productos",
+    "alias_productos",
     "alias_proveedor",
     "eventos_caja",
     "movimientos_stock",

@@ -49,6 +49,7 @@ from fase3_stock_chat import (
     reprocess_pending_ocr_receipts,
     resolve_ambiguous_reconciliation_token,
     resolve_free_ocr_models,
+    resolve_pacific_timezone,
     resolve_receipt_action_token,
     resolve_timezone,
     run_preflight_check,
@@ -57,7 +58,7 @@ from fase3_stock_chat import (
 
 
 LIMA_TZ = resolve_timezone("America/Lima")
-PACIFIC_TZ = timezone(timedelta(hours=-8), name="America/Los_Angeles")
+PACIFIC_TZ = resolve_pacific_timezone()
 FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"JFIF" + (b"\x00" * 32)
 FAKE_PNG = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 32)
 
@@ -387,9 +388,11 @@ class TestFase32TelegramReceipts(unittest.TestCase):
         self.assertIn("Ingreso registrado", _send("/ingreso Coca Cola 500ml 10"))
         self.assertAlmostEqual(get_current_stock(self.conn, "PROD-0001"), 10.0)
 
-        # Ajuste negativo rechazado, delta == 0 no crea fila 0, ajuste válido crea AJUSTE_CONTEO
+        # Ajuste negativo rechazado, valores no finitos rechazados con mensaje claro, delta == 0 no crea fila 0
         self.assertIn("no puede ser negativo", _send("/ajuste Coca Cola 500ml -1"))
         self.assertIn("inválido", _send("/ajuste Coca Cola 500ml NaN"))
+        self.assertIn("finito", _send("/ingreso Coca Cola 500ml inf"))
+        self.assertIn("inválido", _send("/merma Coca Cola 500ml NaN"))
         movs_before = self.conn.execute("SELECT COUNT(*) FROM movimientos_stock;").fetchone()[0]
         self.assertIn("sin diferencias", _send("/ajuste Coca Cola 500ml 10"))
         movs_after = self.conn.execute("SELECT COUNT(*) FROM movimientos_stock;").fetchone()[0]
@@ -723,14 +726,47 @@ class TestFase32TelegramReceipts(unittest.TestCase):
             "PAGO_EXTERNO_O_CREDITO",
         )
         _ = cid_amb
+        # Los 3 tokens ELEGIR_EGRESO creados en sweep1 (2 egresos + Pago externo) deben quedar resueltos.
+        elegir_total = self.conn.execute(
+            "SELECT COUNT(*) FROM interacciones_pendientes WHERE tipo = 'ELEGIR_EGRESO';"
+        ).fetchone()[0]
+        elegir_pend = self.conn.execute(
+            "SELECT COUNT(*) FROM interacciones_pendientes WHERE tipo = 'ELEGIR_EGRESO' AND resuelto = 0;"
+        ).fetchone()[0]
+        self.assertEqual(elegir_total, 3)
+        self.assertEqual(elegir_pend, 0)
 
-        # Verificar preflight --check offline y limpieza AND resuelto = 0 ante fallo HTTP
+    def test_preflight_check_and_orphan_token_cleanup_on_http_failure(self) -> None:
+        now = datetime(2026, 6, 20, 12, 0, tzinfo=LIMA_TZ)
+        # Verificar preflight --check offline (10 tablas incluyendo alias_productos y estado_sistema)
         self.assertEqual(run_preflight_check(self.cfg, db_path=":memory:"), 0)
+
+        # Con BD limpia, fallo HTTP en send_template no deja tokens huérfanos ni transacción abierta
         _insert_product(self.conn, "PROD-TX", "Producto TX", importancia="ALTA", stock_minimo_manual=5)
         failing = _RecordingAdapter(self.conn, fail_on_send=True, assert_no_tx=True)
         with self.assertRaises(RuntimeError):
             evaluate_inventory(self.conn, self.cfg, adapter=failing, chat_id=self.admin_id, now=now)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM interacciones_pendientes;").fetchone()[0], 0)
+
+        # Concurrencia: si un token fue resuelto mientras fallaba el envío, AND resuelto = 0 lo preserva
+        def _resolve_one_then_fail() -> None:
+            self.conn.execute(
+                "UPDATE interacciones_pendientes SET resuelto = 1 WHERE tipo = 'PEDIDO_EN_CAMINO';"
+            )
+            self.conn.commit()
+
+        failing_race = _RecordingAdapter(
+            self.conn,
+            fail_on_send=True,
+            assert_no_tx=True,
+            on_before_send=_resolve_one_then_fail,
+        )
+        with self.assertRaises(RuntimeError):
+            evaluate_inventory(self.conn, self.cfg, adapter=failing_race, chat_id=self.admin_id, now=now)
+        remaining = self.conn.execute(
+            "SELECT tipo, resuelto FROM interacciones_pendientes;"
+        ).fetchall()
+        self.assertEqual([(str(r[0]), int(r[1])) for r in remaining], [("PEDIDO_EN_CAMINO", 1)])
 
 
 if __name__ == "__main__":

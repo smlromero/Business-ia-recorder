@@ -83,7 +83,10 @@ def _parse_number_token(raw: str) -> float:
     cleaned = str(raw or "").strip().replace(",", ".")
     if not cleaned:
         raise ValueError("Falta un valor numérico.")
-    val = float(cleaned)
+    try:
+        val = float(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Valor numérico inválido: '{cleaned}'.") from exc
     if not math.isfinite(val):
         raise ValueError("El número debe ser finito (no NaN ni infinito).")
     return 0.0 if val == 0.0 else val
@@ -142,15 +145,15 @@ def _resolve_official_product(
     return None, None, f"No se encontró el producto '{clean}'."
 
 
-def _parse_product_and_number(args: str) -> Tuple[str, float]:
+def _split_product_and_raw_number(args: str) -> Optional[Tuple[str, str]]:
     parts = str(args or "").strip().split()
     if len(parts) < 2:
-        raise ValueError("Formato inválido.")
-    qty = _parse_number_token(parts[-1])
+        return None
+    raw_number = parts[-1].strip()
     product_query = " ".join(parts[:-1]).strip()
-    if not product_query:
-        raise ValueError("Falta el nombre del producto.")
-    return product_query, qty
+    if not product_query or not raw_number:
+        return None
+    return product_query, raw_number
 
 
 def _parse_merma_args(
@@ -162,11 +165,17 @@ def _parse_merma_args(
     if len(parts) < 2:
         return None, None, None, "", "Uso: /merma <producto> <cantidad> [motivo]"
 
-    # Buscar desde el prefijo más largo que resuelva un producto seguido de un número > 0.
+    # Buscar desde el prefijo más largo que resuelva un producto seguido de una cantidad.
     for split_idx in range(len(parts) - 1, 0, -1):
+        raw_qty = parts[split_idx].strip()
         try:
-            qty = _parse_number_token(parts[split_idx])
-        except ValueError:
+            qty = _parse_number_token(raw_qty)
+        except ValueError as exc:
+            if raw_qty.lower() in ("nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+                prod_query = " ".join(parts[:split_idx]).strip()
+                pid, _nombre, _ = _resolve_official_product(conn, prod_query)
+                if pid is not None:
+                    return None, None, None, "", f"Cantidad inválida: {exc}"
             continue
         if qty <= 0.0:
             return None, None, None, "", "La cantidad de merma debe ser mayor a 0."
@@ -176,14 +185,20 @@ def _parse_merma_args(
             motivo = " ".join(parts[split_idx + 1 :]).strip()
             return pid, nombre, qty, motivo, None
 
-    # Respaldo: asumir último token es cantidad o informar producto no encontrado.
-    try:
-        qty = _parse_number_token(parts[-1])
-        prod_query = " ".join(parts[:-1]).strip()
-        pid, nombre, err = _resolve_official_product(conn, prod_query)
-        return pid, nombre, qty, "", err
-    except ValueError:
-        return None, None, None, "", "Uso: /merma <producto> <cantidad> [motivo]"
+    # Respaldo: si el prefijo es un producto válido y el último token falla como número, informar motivo.
+    raw_last = parts[-1].strip()
+    prod_query = " ".join(parts[:-1]).strip()
+    pid, nombre, err = _resolve_official_product(conn, prod_query)
+    if pid is not None:
+        try:
+            qty = _parse_number_token(raw_last)
+        except ValueError as exc:
+            return None, None, None, "", f"Cantidad inválida: {exc}"
+        if qty <= 0.0:
+            return None, None, None, "", "La cantidad de merma debe ser mayor a 0."
+        return pid, nombre, qty, "", None
+
+    return None, None, None, "", err or "Uso: /merma <producto> <cantidad> [motivo]"
 
 
 def _help_text() -> str:
@@ -324,10 +339,15 @@ def _handle_command(
         return
 
     if cmd == "/ingreso":
-        try:
-            prod_query, qty = _parse_product_and_number(args)
-        except ValueError:
+        split_res = _split_product_and_raw_number(args)
+        if split_res is None:
             _safe_send(conn, adapter, chat_id, "Uso: /ingreso <producto> <cantidad>")
+            return
+        prod_query, raw_qty = split_res
+        try:
+            qty = _parse_number_token(raw_qty)
+        except ValueError as exc:
+            _safe_send(conn, adapter, chat_id, f"Cantidad inválida: {exc}")
             return
         if qty <= 0.0:
             _safe_send(conn, adapter, chat_id, "La cantidad de ingreso debe ser mayor a 0.")
@@ -369,10 +389,15 @@ def _handle_command(
         return
 
     if cmd == "/ajuste":
-        try:
-            prod_query, conteo_real = _parse_product_and_number(args)
-        except ValueError:
+        split_res = _split_product_and_raw_number(args)
+        if split_res is None:
             _safe_send(conn, adapter, chat_id, "Uso: /ajuste <producto> <conteo_real>")
+            return
+        prod_query, raw_count = split_res
+        try:
+            conteo_real = _parse_number_token(raw_count)
+        except ValueError as exc:
+            _safe_send(conn, adapter, chat_id, f"Conteo inválido: {exc}")
             return
         if conteo_real < 0.0:
             _safe_send(conn, adapter, chat_id, "El conteo real no puede ser negativo.")
