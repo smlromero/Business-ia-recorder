@@ -454,6 +454,19 @@ def _resolve_order_since(
     return None
 
 
+def _cleanup_unspent_tokens(conn: sqlite3.Connection, tokens: Sequence[str]) -> None:
+    """Elimina tokens huérfanos solo si no fueron resueltos concurrentemente."""
+    clean = [t for t in tokens if t]
+    if not clean:
+        return
+    placeholders = ", ".join("?" for _ in clean)
+    with conn:
+        conn.execute(
+            f"DELETE FROM interacciones_pendientes WHERE token IN ({placeholders}) AND resuelto = 0;",
+            tuple(clean),
+        )
+
+
 def _send_q1_alert_tx(
     conn: sqlite3.Connection,
     *,
@@ -465,8 +478,8 @@ def _send_q1_alert_tx(
     evaluation: ProductEvaluation,
 ) -> None:
     expira_en = format_aware_iso(now_local + timedelta(hours=token_ttl_horas))
-    conn.execute("SAVEPOINT sp_q1_send;")
-    try:
+    # Paso A: confirmar tokens y estado previo en SQLite antes de salir a red.
+    with conn:
         tok_pedido = _insert_pending_token(
             conn,
             tipo="PEDIDO_EN_CAMINO",
@@ -489,21 +502,34 @@ def _send_q1_alert_tx(
             payload={"id_producto": evaluation.id_producto},
             expira_en=expira_en,
         )
-        actions = [
-            ActionButton(id_token=tok_pedido, label="Ya lo pedi"),
-            ActionButton(id_token=tok_corregir, label="Corregir stock"),
-            ActionButton(id_token=tok_posponer, label="Posponer 24h"),
-        ]
-        params = {
-            "id_producto": evaluation.id_producto,
-            "producto": evaluation.nombre_estandar,
-            "stock_actual": evaluation.stock_actual,
-            "modo_calculo": evaluation.modo_calculo,
-            "dias_cobertura": evaluation.dias_cobertura_calc,
-            "cantidad_sugerida": evaluation.cantidad_sugerida,
-            "cuadrante": evaluation.cuadrante_actual,
-        }
+    if conn.in_transaction:
+        conn.commit()
+
+    actions = [
+        ActionButton(id_token=tok_pedido, label="Ya lo pedi"),
+        ActionButton(id_token=tok_corregir, label="Corregir stock"),
+        ActionButton(id_token=tok_posponer, label="Posponer 24h"),
+    ]
+    params = {
+        "id_producto": evaluation.id_producto,
+        "producto": evaluation.nombre_estandar,
+        "stock_actual": evaluation.stock_actual,
+        "modo_calculo": evaluation.modo_calculo,
+        "dias_cobertura": evaluation.dias_cobertura_calc,
+        "cantidad_sugerida": evaluation.cantidad_sugerida,
+        "cuadrante": evaluation.cuadrante_actual,
+    }
+    created_tokens = (tok_pedido, tok_corregir, tok_posponer)
+
+    # Paso B: HTTP externo sin sostener SAVEPOINT ni transacción de escritura abierta.
+    try:
         adapter.send_template(chat_id, TEMPLATE_Q1_CRITICAL_STOCK, params, actions=actions)
+    except Exception:
+        _cleanup_unspent_tokens(conn, created_tokens)
+        raise
+
+    # Paso C: confirmar cooldown únicamente tras envío efectivo.
+    with conn:
         conn.execute(
             """
             UPDATE estado_alertas
@@ -514,13 +540,6 @@ def _send_q1_alert_tx(
             """,
             (now_iso, evaluation.stock_actual, evaluation.id_producto),
         )
-        conn.execute("RELEASE SAVEPOINT sp_q1_send;")
-        conn.commit()
-    except Exception:
-        conn.execute("ROLLBACK TO SAVEPOINT sp_q1_send;")
-        conn.execute("RELEASE SAVEPOINT sp_q1_send;")
-        conn.commit()
-        raise
 
 
 def _send_micro_verif_tx(
@@ -534,8 +553,8 @@ def _send_micro_verif_tx(
     evaluation: ProductEvaluation,
 ) -> None:
     expira_en = format_aware_iso(now_local + timedelta(hours=token_ttl_horas))
-    conn.execute("SAVEPOINT sp_micro_send;")
-    try:
+    # Paso A: confirmar tokens y estado previo en SQLite antes de salir a red.
+    with conn:
         tok_si = _insert_pending_token(
             conn,
             tipo="MICRO_VERIF",
@@ -552,18 +571,31 @@ def _send_micro_verif_tx(
             },
             expira_en=expira_en,
         )
-        actions = [
-            ActionButton(id_token=tok_si, label="Si"),
-            ActionButton(id_token=tok_corregir, label="Corregir"),
-        ]
-        params = {
-            "id_producto": evaluation.id_producto,
-            "producto": evaluation.nombre_estandar,
-            "stock_actual": evaluation.stock_actual,
-            "modo_calculo": evaluation.modo_calculo,
-            "dias_cobertura": evaluation.dias_cobertura_calc,
-        }
+    if conn.in_transaction:
+        conn.commit()
+
+    actions = [
+        ActionButton(id_token=tok_si, label="Si"),
+        ActionButton(id_token=tok_corregir, label="Corregir"),
+    ]
+    params = {
+        "id_producto": evaluation.id_producto,
+        "producto": evaluation.nombre_estandar,
+        "stock_actual": evaluation.stock_actual,
+        "modo_calculo": evaluation.modo_calculo,
+        "dias_cobertura": evaluation.dias_cobertura_calc,
+    }
+    created_tokens = (tok_si, tok_corregir)
+
+    # Paso B: HTTP externo sin sostener SAVEPOINT ni transacción de escritura abierta.
+    try:
         adapter.send_template(chat_id, TEMPLATE_STOCK_MICRO_VERIF, params, actions=actions)
+    except Exception:
+        _cleanup_unspent_tokens(conn, created_tokens)
+        raise
+
+    # Paso C: confirmar cooldown únicamente tras envío efectivo.
+    with conn:
         conn.execute(
             """
             UPDATE estado_alertas
@@ -572,13 +604,6 @@ def _send_micro_verif_tx(
             """,
             (now_iso, evaluation.id_producto),
         )
-        conn.execute("RELEASE SAVEPOINT sp_micro_send;")
-        conn.commit()
-    except Exception:
-        conn.execute("ROLLBACK TO SAVEPOINT sp_micro_send;")
-        conn.execute("RELEASE SAVEPOINT sp_micro_send;")
-        conn.commit()
-        raise
 
 
 def _send_q3_digest_tx(
@@ -604,17 +629,11 @@ def _send_q3_digest_tx(
             for item in q3_items
         ],
     }
-    conn.execute("SAVEPOINT sp_q3_send;")
-    try:
-        adapter.send_template(chat_id, TEMPLATE_Q3_STOCK_DIGEST, params, actions=None)
+    if conn.in_transaction:
+        conn.commit()
+    adapter.send_template(chat_id, TEMPLATE_Q3_STOCK_DIGEST, params, actions=None)
+    with conn:
         _set_system_value(conn, SYSTEM_KEY_Q3_LAST_DIGEST, now_iso, now_iso)
-        conn.execute("RELEASE SAVEPOINT sp_q3_send;")
-        conn.commit()
-    except Exception:
-        conn.execute("ROLLBACK TO SAVEPOINT sp_q3_send;")
-        conn.execute("RELEASE SAVEPOINT sp_q3_send;")
-        conn.commit()
-        raise
 
 
 def evaluate_inventory(

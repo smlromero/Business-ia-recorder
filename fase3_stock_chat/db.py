@@ -125,6 +125,10 @@ CREATE TABLE IF NOT EXISTS comprobantes_compra (
     ),
     egreso_evento_id INTEGER,
     hash_imagen TEXT NOT NULL,
+    ruta_imagen_local TEXT,
+    caption_texto TEXT,
+    cargado_en TEXT,
+    motivo_pendiente TEXT,
     canal_origen TEXT,
     usuario_id TEXT,
     creado_en TEXT NOT NULL,
@@ -237,12 +241,30 @@ def open_connection(db_path: Union[str, Path]) -> sqlite3.Connection:
     return configure_connection(conn)
 
 
+_COMPROBANTES_ADDITIVE_COLUMNS = (
+    ("ruta_imagen_local", "TEXT"),
+    ("caption_texto", "TEXT"),
+    ("cargado_en", "TEXT"),
+    ("motivo_pendiente", "TEXT"),
+)
+
+
+def _ensure_additive_columns(conn: sqlite3.Connection) -> None:
+    """Agrega de forma idempotente columnas aditivas en bases SQLite creadas previamente."""
+    rows = conn.execute("PRAGMA table_info(comprobantes_compra);").fetchall()
+    existing = {str(r[1]) for r in rows}
+    for col_name, col_type in _COMPROBANTES_ADDITIVE_COLUMNS:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE comprobantes_compra ADD COLUMN {col_name} {col_type};")
+
+
 def init_db(target: Union[str, Path, sqlite3.Connection]) -> None:
     """Crea de forma idempotente todas las tablas, índices y triggers del esquema Fase 3."""
     owns_conn = not isinstance(target, sqlite3.Connection)
     conn = open_connection(target) if owns_conn else configure_connection(target)
     try:
         conn.executescript(SCHEMA_SQL)
+        _ensure_additive_columns(conn)
         # Reaplicar PRAGMAs tras executescript para asegurar foreign_keys y busy_timeout activos
         configure_connection(conn)
         conn.commit()
