@@ -392,7 +392,7 @@ class TestFase32TelegramReceipts(unittest.TestCase):
         self.assertIn("no puede ser negativo", _send("/ajuste Coca Cola 500ml -1"))
         self.assertIn("inválido", _send("/ajuste Coca Cola 500ml NaN"))
         self.assertIn("finito", _send("/ingreso Coca Cola 500ml inf"))
-        self.assertIn("inválido", _send("/merma Coca Cola 500ml NaN"))
+        self.assertIn("inválida", _send("/merma Coca Cola 500ml NaN"))
         movs_before = self.conn.execute("SELECT COUNT(*) FROM movimientos_stock;").fetchone()[0]
         self.assertIn("sin diferencias", _send("/ajuste Coca Cola 500ml 10"))
         movs_after = self.conn.execute("SELECT COUNT(*) FROM movimientos_stock;").fetchone()[0]
