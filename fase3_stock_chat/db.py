@@ -174,6 +174,12 @@ CREATE TABLE IF NOT EXISTS interacciones_pendientes (
     resuelto INTEGER NOT NULL DEFAULT 0 CHECK (resuelto IN (0, 1))
 );
 
+CREATE TABLE IF NOT EXISTS estado_sistema (
+    clave TEXT PRIMARY KEY,
+    valor TEXT NOT NULL,
+    actualizado_en TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_movimientos_stock_producto_fecha
     ON movimientos_stock (id_producto, creado_en);
 
