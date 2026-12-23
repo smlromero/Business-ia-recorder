@@ -8,11 +8,18 @@ import math
 import sqlite3
 from typing import Callable, List, Optional, Sequence, Tuple
 
+from .analytics import (
+    format_cash_summary_text,
+    format_sales_summary_text,
+    resumen_caja_y_compras,
+    ventas_total_rango,
+)
 from .config import Phase3Config
 from .gemini_free import FreeOcrResult
 from .ledger import append_stock_movement, get_current_stock, normalize_product_key, resolve_product
 from .messaging import ActionButton, IncomingEvent, MessagingAdapter
 from .messaging.telegram import DEFAULT_ADMIN_ROLES, check_user_authorization
+from .nlq_agent import NlqResponse, answer_natural_language_query
 from .receipts import (
     process_incoming_receipt,
     reprocess_pending_ocr_receipts,
@@ -205,6 +212,8 @@ def _help_text() -> str:
     return "\n".join(
         [
             "Comandos disponibles (0 IA, siempre activos):",
+            "/ventas [YYYY-MM-DD] — Resumen de ventas del día (por defecto hoy)",
+            "/caja [YYYY-MM-DD] — Resumen de caja física y compras del día",
             "/stock [filtro] — Stock actual, modo y cuadrante",
             "/compras — Lista priorizada (Q1 -> Q2 -> Q3)",
             "/ingreso <producto> <cantidad> — Registrar ingreso manual",
@@ -213,7 +222,7 @@ def _help_text() -> str:
             "/pendientes — Boletas pendientes de OCR, confirmar o conciliar",
             "/reprocesar [id] — Reintentar OCR sobre boletas en cola",
             "/cancelar — Cancelar corrección de stock en curso",
-            "También puedes enviar la foto de una boleta o factura (opcional: texto con 'yape', 'credito', etc.).",
+            "También puedes enviar la foto de una boleta/factura o escribir una pregunta libre sobre ventas, stock, caja o compras.",
         ]
     )
 
@@ -336,6 +345,36 @@ def _handle_command(
 
     if cmd == "/pendientes":
         _safe_send(conn, adapter, chat_id, _handle_pendientes_cmd(conn))
+        return
+
+    if cmd == "/ventas":
+        fecha_arg = args.strip() or now_local.date().isoformat()
+        try:
+            data = ventas_total_rango(
+                conn,
+                cfg,
+                fecha_inicio=fecha_arg,
+                fecha_fin=fecha_arg,
+                now=now_local,
+            )
+            _safe_send(conn, adapter, chat_id, format_sales_summary_text(data))
+        except ValueError as exc:
+            _safe_send(conn, adapter, chat_id, f"Uso: /ventas [YYYY-MM-DD] ({exc})")
+        return
+
+    if cmd == "/caja":
+        fecha_arg = args.strip() or now_local.date().isoformat()
+        try:
+            data = resumen_caja_y_compras(
+                conn,
+                cfg,
+                fecha_inicio=fecha_arg,
+                fecha_fin=fecha_arg,
+                now=now_local,
+            )
+            _safe_send(conn, adapter, chat_id, format_cash_summary_text(data))
+        except ValueError as exc:
+            _safe_send(conn, adapter, chat_id, f"Uso: /caja [YYYY-MM-DD] ({exc})")
         return
 
     if cmd == "/ingreso":
@@ -599,6 +638,7 @@ def handle_incoming_event(
     *,
     allowed_roles: Sequence[str] = DEFAULT_ADMIN_ROLES,
     ocr_fn: Optional[Callable[..., FreeOcrResult]] = None,
+    nlq_fn: Optional[Callable[..., NlqResponse]] = None,
     now: Optional[datetime] = None,
 ) -> bool:
     """Procesa un evento entrante validando whitelist `ADMIN` antes de BD de negocio o IA."""
@@ -699,10 +739,9 @@ def handle_incoming_event(
         _safe_send(conn, adapter, event.chat_id, res.mensaje)
         return True
 
-    _safe_send(
-        conn,
-        adapter,
-        event.chat_id,
-        "Usa /ayuda para ver los comandos disponibles o envía la foto de una boleta.",
-    )
+    if conn.in_transaction:
+        conn.commit()
+    nlq_handler = nlq_fn or answer_natural_language_query
+    nlq_resp = nlq_handler(conn, cfg, text, now=now_local)
+    _safe_send(conn, adapter, event.chat_id, nlq_resp.text)
     return True

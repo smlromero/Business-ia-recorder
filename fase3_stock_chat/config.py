@@ -32,6 +32,7 @@ DEFAULT_FREE_OCR_MODELS = (
     "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
 )
+DEFAULT_FREE_NLQ_MODELS = DEFAULT_FREE_OCR_MODELS
 _SUPPORTED_CHANNELS = frozenset({"telegram", "whatsapp"})
 _TRUTHY = frozenset({"1", "true", "yes", "si", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -79,6 +80,11 @@ class ChatAiSettings:
     modelo_consultas: str = "CONFIGURABLE_GEMINI_FAST"
     solo_free: bool = True
     api_key_env: str = "GEMINI_FREE_API_KEY"
+    modelos_nlq_free: List[str] = field(default_factory=lambda: list(DEFAULT_FREE_NLQ_MODELS))
+    max_tool_rounds: int = 3
+    max_result_limit: int = 25
+    max_parallel_tool_calls: int = 4
+    max_question_chars: int = 800
 
 
 @dataclass
@@ -240,6 +246,34 @@ def validate_phase3_config(cfg: Phase3Config) -> Phase3Config:
         section_name="chat_ia",
     )
     cfg.chat_ia.modelo_consultas = str(cfg.chat_ia.modelo_consultas or "").strip()
+    raw_nlq_models = cfg.chat_ia.modelos_nlq_free or []
+    if not isinstance(raw_nlq_models, list):
+        raise ValueError("'chat_ia.modelos_nlq_free' debe ser una lista de nombres de modelo.")
+    normalized_nlq_models: List[str] = []
+    for item in raw_nlq_models:
+        cleaned = str(item or "").strip()
+        if not cleaned or cleaned.upper().startswith("CONFIGURABLE_"):
+            continue
+        if cleaned not in normalized_nlq_models:
+            normalized_nlq_models.append(cleaned)
+    cfg.chat_ia.modelos_nlq_free = normalized_nlq_models or list(DEFAULT_FREE_NLQ_MODELS)
+
+    for attr, low, high in (
+        ("max_tool_rounds", 1, 5),
+        ("max_result_limit", 1, 50),
+        ("max_parallel_tool_calls", 1, 8),
+        ("max_question_chars", 50, 4000),
+    ):
+        raw_val = getattr(cfg.chat_ia, attr)
+        if isinstance(raw_val, bool):
+            raise ValueError(f"'chat_ia.{attr}' debe ser un entero entre {low} y {high}.")
+        try:
+            int_val = int(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"'chat_ia.{attr}' debe ser un entero entre {low} y {high}.") from exc
+        if int_val < low or int_val > high:
+            raise ValueError(f"'chat_ia.{attr}' debe estar entre {low} y {high} (recibido: {int_val}).")
+        setattr(cfg.chat_ia, attr, int_val)
 
     cfg.backup.drive_folder = str(cfg.backup.drive_folder or "Backups_Fase3_DB").strip()
     cfg.backup.retencion_dias = max(1, int(cfg.backup.retencion_dias))
@@ -320,6 +354,14 @@ def load_phase3_config(config_path: Optional[Union[str, Path]] = None) -> Phase3
     env_chat_model = os.environ.get("FASE3_MODELO_CONSULTAS", "").strip()
     if env_chat_model:
         cfg.chat_ia.modelo_consultas = env_chat_model
+
+    env_nlq_models = os.environ.get("FASE3_MODELOS_NLQ_FREE", "").strip()
+    if env_nlq_models:
+        cfg.chat_ia.modelos_nlq_free = [m.strip() for m in env_nlq_models.split(",") if m.strip()]
+
+    env_max_rounds = os.environ.get("FASE3_MAX_TOOL_ROUNDS", "").strip()
+    if env_max_rounds:
+        cfg.chat_ia.max_tool_rounds = int(env_max_rounds)
 
     return validate_phase3_config(cfg)
 

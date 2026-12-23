@@ -45,7 +45,8 @@ El modulo nuevo vive aislado (`fase3_stock_chat/`) para no depender de como se o
   |-- reconciliation.py     (conciliacion movil +/- 24 h contra EGRESO_CAJA)
   |-- commands.py           (whitelist ADMIN, comandos deterministicos, callbacks, 2 pasos)
   |-- runner.py / __main__.py (CLI --check y bucle continuo con SIGINT/SIGTERM)
-  |-- analytics_service.py  (Fase 3.3 futura: consultas / tool calling)
+  |-- analytics.py          (Fase 3.3: consultas determinísticas de solo lectura)
+  |-- nlq_agent.py          (Fase 3.3: *function calling* read-only Gemini Free)
   |-- messaging/
         |-- base.py         (interfaz MessagingAdapter + DTOs + plantillas)
         |-- telegram.py     (v1: Bot API long polling)
@@ -250,6 +251,8 @@ Cuando un producto `ALTA` se aproxima al limite entre Q2 y Q1 (`AUTO`: `dias_cob
 ## 6. Fase 3.2 - Gestion agil y fotos de boletas
 
 ### 6.1 Comandos deterministicos (sin IA)
+- `/ventas [YYYY-MM-DD]` - resumen de ventas del dia calendario `America/Lima` (por defecto hoy, 0 tokens).
+- `/caja [YYYY-MM-DD]` - resumen de caja fisica (`Ventas - Egresos de caja`) y compras confirmadas del dia (por defecto hoy, 0 tokens).
 - `/stock [filtro]` - muestra stock actual, cuadrante, modo (`MANUAL`/`AUTO`) y cobertura.
 - `/compras` - lista consolidada ordenada por prioridad: **Q1 -> Q2 (en ventana) -> Q3**.
 - `/ingreso <producto> <cantidad>` - carga manual rapida (`INGRESO_COMPRA`).
@@ -288,16 +291,17 @@ La conciliacion **no bloquea** la carga de stock y corre en dos momentos:
 
 ## 7. Fase 3.3 - Consultas de ventas bajo demanda (IA)
 
-- **Principio de exactitud:** el LLM nunca recibe tablas crudas ni calcula sumas/promedios. Solo interpreta la pregunta, invoca herramientas (*function calling*) en Python sobre SQLite y redacta la respuesta usando el JSON exacto devuelto.
+- **Principio de exactitud:** el LLM nunca recibe tablas crudas ni calcula sumas/promedios. Solo interpreta la pregunta, invoca herramientas (*function calling*) en Python (`analytics.py` + `nlq_agent.py`) sobre SQLite y redacta la respuesta usando el JSON exacto devuelto.
+- **Corte temporal:** las consultas de ventas y caja usan **dia calendario `America/Lima` (`00:00–23:59`)**, distinto del corte nocturno `03:45` de Fase 2. Todos los timestamps se convierten a `America/Lima` mediante `parse_aware_datetime` en Python.
 - **Herramientas de solo lectura:**
   - `ventas_total_rango(fecha_inicio, fecha_fin, metodo_pago=None)`
-  - `ventas_por_franja_horaria(fecha, hora_inicio, hora_fin)`
-  - `top_y_peores_productos(fecha_inicio, fecha_fin, ordenar_por='unidades'|'monto'|'margen', limite=10)`
-  - `estado_stock(filtro_producto=None, cuadrante=None)`
+  - `ventas_por_franja_horaria(fecha, hora_inicio, hora_fin)` (`HH:MM` inicializa a `:00` y final a `:59`)
+  - `top_y_peores_productos(fecha_inicio, fecha_fin, ordenar_por='unidades'|'monto'|'margen', limite=10)` — ignora ventas con `cantidad` invalida o `<= 0`; `peores` incluye unicamente productos vendidos en el periodo; `costo_unitario_ref` incluye IGV (convencion Fase 3.2) y nunca se trata `NULL` como `0` (productos sin costo se excluyen del ranking por margen y se reportan aparte en `sin_costo_registrado`).
+  - `estado_stock(filtro_producto=None, cuadrante=None)` — estrictamente *read-only* (no modifica `estado_alertas`, `ultima_alerta_en` ni `interacciones_pendientes`).
   - `comparativa_periodos(fecha_base, fecha_comp)`
-  - `resumen_caja_y_compras(fecha_inicio, fecha_fin)` (separa `EGRESO_CAJA` de `PAGO_EXTERNO_O_CREDITO`)
-- **Frescura visible:** toda respuesta numerica de ventas debe incluir la marca de agua de datos (*"Actualizado hasta bloque HH:MM"*).
-- **Solo cuota Free:** usa `GEMINI_FREE_API_KEY` con rotacion multi-modelo Free y sin fallback pago. Si la cuota diaria se agota o persiste `503`, responde avisando la falta de cuota mientras los comandos deterministicos (`/stock`, `/compras`, `/ingreso`, `/ajuste`, `/merma`, `/pendientes`) siguen operativos.
+  - `resumen_caja_y_compras(fecha_inicio, fecha_fin)` — separa `EGRESO_CAJA` de `PAGO_EXTERNO_O_CREDITO` (que no modifica caja fisica); excluye `PENDIENTE_OCR`, `PENDIENTE_CONFIRMAR`, `REVERTIDO` y `RECHAZADO` de compras confirmadas (reportando los pendientes de revision aparte). Filtra `comprobantes_compra` por `fecha_emision` (`YYYY-MM-DD`) con fallback a `cargado_en`/`creado_en` en `America/Lima`.
+- **Frescura visible:** toda respuesta numerica de ventas debe incluir la marca de agua de datos (*"Actualizado hasta bloque HH:MM"* si el ultimo evento es de hoy, o *"Actualizado hasta bloque YYYY-MM-DD HH:MM"* si es de otro dia; mensaje explicito si `eventos_caja` esta vacia).
+- **Solo cuota Free y acotamiento RPD:** usa `GEMINI_FREE_API_KEY` con rotacion multi-modelo Free (`modelos_nlq_free`), sin fallback pago, con `max_tool_rounds` (default `3`), limite de llamadas paralelas por ronda (`max_parallel_tool_calls`, default `4`), deduplicacion de `tool_calls` identicos dentro de la misma pregunta y truncado de preguntas largas (`max_question_chars`, default `800`). Si un modelo devuelve HTTP `400` por no soportar `tools` o `reasoning_effort`, rota limpiamente al siguiente modelo Free. Si la cuota diaria se agota o persiste `503`, responde avisando la falta de cuota y sugiere los comandos deterministicos (`/ventas`, `/caja`, `/stock`, `/compras`, `/pendientes`, `/ayuda`).
 
 ---
 
@@ -387,7 +391,16 @@ class MessagingAdapter(Protocol):
   "chat_ia": {
     "modelo_consultas": "CONFIGURABLE_GEMINI_FAST",
     "solo_free": true,
-    "api_key_env": "GEMINI_FREE_API_KEY"
+    "api_key_env": "GEMINI_FREE_API_KEY",
+    "modelos_nlq_free": [
+      "gemini-3.8-flash",
+      "gemini-3.6-flash",
+      "gemini-4-helium",
+      "gemini-4-hydrogen",
+      "gemini-3.5-flash-lite"
+    ],
+    "max_tool_rounds": 3,
+    "max_result_limit": 25
   },
   "backup": {
     "drive_folder": "Backups_Fase3_DB",
