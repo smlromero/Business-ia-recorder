@@ -10,7 +10,10 @@
     "micro_verif_cooldown_dias": 7,
     "q3_digest_hora": "21:00",
     "q3_digest_cadencia_horas": 48,
-    "check_interval_min": 60
+    "check_interval_min": 60,
+    "micro_verif_margen_dias": 1.0,
+    "micro_verif_margen_unidades": 2.0,
+    "token_ttl_horas": 72
   },
   "boletas": {
     "tolerancia_redondeo_soles": 0.20,

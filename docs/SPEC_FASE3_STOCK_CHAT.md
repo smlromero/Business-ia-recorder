@@ -184,9 +184,10 @@ Control de cuadrante y anti-spam.
 - `stock_en_ultima_alerta` (`REAL`)
 - `ultima_micro_verif_en` (`TEXT`)
 
-### 4.8 `usuarios_autorizados` e `interacciones_pendientes`
+### 4.8 `usuarios_autorizados`, `interacciones_pendientes` y `estado_sistema`
 - `usuarios_autorizados`: `canal`, `usuario_externo_id`, `nombre`, `rol` (`ADMIN`, `OPERADOR`, `SOLO_LECTURA`), `activo`. PK `(canal, usuario_externo_id)`.
 - `interacciones_pendientes`: `token` (`TEXT PK` corto), `tipo` (`CONFIRMAR_BOLETA`, `DESHACER_BOLETA`, `PEDIDO_EN_CAMINO`, `POSPONER_ALERTA`, `MICRO_VERIF`, `ELEGIR_EGRESO`, `CORREGIR_STOCK`), `payload_json`, `expira_en`, `resuelto` (`INTEGER DEFAULT 0`).
+- `estado_sistema`: `clave` (`TEXT PK`), `valor` (`TEXT NOT NULL`), `actualizado_en` (`TEXT NOT NULL`). Persiste metadatos operativos entre reinicios: `q3_ultimo_digest_en` (ultimo envio del resumen agrupado Q3) y `pedido_desde:<id_producto>` (marca temporal exacta de `PEDIDO_EN_CAMINO` para detectar `INGRESO_COMPRA` posterior).
 
 *(Indices recomendados: `movimientos_stock(id_producto, creado_en)`, `eventos_caja(fecha, tipo_movimiento)`, `eventos_caja(estado_conciliacion)`, `comprobantes_compra(hash_imagen)`, `comprobantes_compra(estado_conciliacion)`.)*
 
@@ -203,9 +204,9 @@ Ejecucion **100% deterministica en Python** (cero llamadas a IA). Se dispara tra
    - `BAJA`: `stock <= stock_minimo_manual` (o `<= 0`) -> **Q3** (`en_lista_compra = 1`); resto -> **Q4**.
 
 2. **Modo `AUTO`:** aplica cuando existen `>= min_dias_historial` dias registrados y demanda `> 0`.
-   - Ventana movil: ultimos `ventana_demanda_dias` (default: 28 dias, minimo 14).
+   - Ventana movil: ultimos `ventana_demanda_dias` (default: 28 dias, minimo 14) de dias calendario cerrados en `America/Lima` (todos los timestamps se normalizan a `datetime` *aware* en `America/Lima` antes de agrupar o comparar).
    - Se excluyen dias con `stock_cierre <= 0` para que los quiebres no bajen artificialmente el promedio real.
-   - Se usa **media recortada** (*trimmed mean*, descartando el dia mas alto y el mas bajo si hay suficientes muestras) para evitar que una compra atipica dispare falsas alarmas.
+   - Se usa **media recortada** (*trimmed mean*, descartando el dia mas alto y el mas bajo cuando existen `>= 5` muestras validas con `stock_cierre > 0`; con `1..4` muestras se usa media aritmetica simple) para evitar que una compra atipica dispare falsas alarmas.
    - `dias_cobertura = stock_actual / venta_diaria_efectiva`
    - **Piso de seguridad:** aunque el calculo por cobertura diga "hay dias", si `stock_actual <= stock_minimo_manual` (o `<= 0`), se fuerza estado urgente (**Q1** si `ALTA`, **Q3** si `BAJA`).
    - Umbrales dinamicos:
@@ -220,21 +221,22 @@ Ejecucion **100% deterministica en Python** (cero llamadas a IA). Se dispara tra
 ### 5.2 Politicas de notificacion por cuadrante
 - **Q1 (Importante + Urgente):** notificacion inmediata con stock actual, cobertura/modo, cantidad sugerida (`max(0, stock_objetivo - stock)` si esta definida) y acciones rapidas: `Ya lo pedi`, `Corregir stock`, `Posponer 24h`.
 - **Q2 (Importante + No urgente):** sin interrupcion. Se muestra en `/compras` y en resumenes de planificacion cuando `en_lista_compra = 1`.
-- **Q3 (No importante + Urgente):** sin alarma individual. Se envia en un unico resumen agrupado segun frecuencia configurable (ej. al cierre o cada 48h), **solo si existen items en Q3**.
+- **Q3 (No importante + Urgente):** sin alarma individual. Se envia en un unico resumen agrupado (`send_template('q3_resumen_stock', ...)`) respetando `q3_digest_hora` (`21:00`, `America/Lima`) y `q3_digest_cadencia_horas` (`48`), **solo si existen items en Q3**. Cuando `q3_digest_cadencia_horas` es multiplo de `24`, la cadencia se evalua por dias calendario en `America/Lima` (`(hoy_local - ultimo_digest_local.date()).days >= cadencia // 24`) para evitar desfase (*drift*) entre envios. Si no es multiplo de `24`, se compara por diferencia exacta en horas.
 - **Q4 (No importante + No urgente):** silencio.
 
 ### 5.3 Anti-spam y ciclo de vida de alerta
 - *Cooldown* configurable (default: 24h) para no repetir alertas del mismo producto, salvo que el stock caiga de `> 0` a `<= 0` (transicion a quiebre real).
-- `PEDIDO_EN_CAMINO`: silencia el producto durante `lead_time_dias + 1` o hasta que se registre un `INGRESO_COMPRA` para ese `id_producto` (lo que ocurra primero).
+- `PEDIDO_EN_CAMINO`: silencia el producto durante `lead_time_dias + 1` o hasta que se registre un `INGRESO_COMPRA` con `datetime` *aware* posterior a `pedido_desde:<id_producto>` (lo que ocurra primero). Al salir de `PEDIDO_EN_CAMINO`, se elimina `pedido_desde:<id_producto>` de `estado_sistema`; si el producto continua en **Q1**, se limpia `ultima_alerta_en` para avisar de inmediato iniciando un nuevo *cooldown* de 24h.
 - `POSPUESTO_24H`: silencia durante 24h exactas.
 - Al volver `stock_actual` por encima del umbral urgente, el estado regresa a `NORMAL`.
+- **No consumir cooldowns sin envio efectivo:** si falta `adapter` o `chat_id`, o si `send_template()` lanza excepcion, no se actualizan `ultima_alerta_en`, `ultima_micro_verif_en` ni `q3_ultimo_digest_en` ni se dejan tokens huerfanos en `interacciones_pendientes`.
 
 ### 5.4 Micro-verificacion de desfase (*Inventory Drift*)
-Cuando un producto `ALTA` se aproxima al limite entre Q2 y Q1 (ej. dentro de un margen configurable sobre el umbral urgente) y han pasado `>= micro_verif_cooldown_dias` (default: 7) desde `ultima_verificacion_fisica`, el bot envia una consulta breve:
+Cuando un producto `ALTA` se aproxima al limite entre Q2 y Q1 (`AUTO`: `dias_cobertura <= umbral_urgente + micro_verif_margen_dias`; `MANUAL`: `stock_actual <= max(0, stock_minimo_manual) + micro_verif_margen_unidades`) y han pasado `>= micro_verif_cooldown_dias` (default: 7) desde `ultima_verificacion_fisica` y `ultima_micro_verif_en`, el bot envia una consulta breve:
 > *"Calculo: X und de [Producto]. Es correcto?"* - Botones: `Si` | `Corregir`
 
-- `Si`: actualiza `ultima_verificacion_fisica`.
-- `Corregir`: solicita conteo real, inserta `AJUSTE_CONTEO` en el Kardex y recalcula cuadrante inmediatamente.
+- `Si`: actualiza `ultima_verificacion_fisica` y resuelve el token de forma atomica.
+- `Corregir`: solicita conteo real (rechaza valores negativos, `NaN` o infinitos sin quemar el token). Si `delta != 0`, inserta `AJUSTE_CONTEO` en el Kardex; si `delta == 0`, actualiza `ultima_verificacion_fisica` y resuelve el token limpiamente sin insertar fila `0` en `movimientos_stock`. Luego recalcula el cuadrante inmediatamente.
 
 ---
 
@@ -324,7 +326,7 @@ class MessagingAdapter(Protocol):
 
 ### Reglas de portabilidad para migrar a WhatsApp sin reescribir logica
 1. **Plantillas nombradas para mensajes proactivos:** las alertas enviadas sin mensaje previo del usuario (`q1_stock_critico`, `q3_resumen_stock`, `micro_verificacion_stock`, `recordatorio_boleta`, `conciliacion_ambigua`) siempre se emiten mediante `send_template(template_name, params, actions)`. En Telegram se renderizan localmente; en WhatsApp Cloud API se mapean a plantillas preaprobadas de Meta fuera de la ventana de atencion.
-2. **Acciones cortas y tokens:** nunca codificar JSON o nombres largos en el callback del boton; guardar el payload en `interacciones_pendientes` y enviar solo un `id_token` breve.
+2. **Acciones cortas y tokens:** nunca codificar JSON o nombres largos en el callback del boton; guardar el payload en `interacciones_pendientes` y enviar solo un `id_token` opaco con `len(id_token.encode("utf-8")) <= 64` (limite real en bytes UTF-8). La resolucion se ejecuta con actualizacion atomica condicional (`WHERE token = ? AND resuelto = 0`) dentro de la misma transaccion que modifica stock o estados.
 3. **Texto estructurado neutral:** cada adaptador aplica su propio formateo seguro (`Markdown`/texto plano).
 4. **TelegramAdapter (v1):** usa Bot API con *long polling* (solo conexiones salientes HTTPS, sin dominio publico ni puertos entrantes en OCI).
 5. **WhatsAppCloudAdapter (v2 futuro):** reemplaza el transporte agregando endpoint HTTPS webhook y el mapeo de `template_name`; **no requiere modificar** `stock_engine.py`, `receipt_service.py` ni `analytics_service.py`. *(Revisar limites vigentes de Meta Cloud API y Telegram Bot API al implementar cada adaptador.)*
@@ -351,7 +353,10 @@ class MessagingAdapter(Protocol):
     "micro_verif_cooldown_dias": 7,
     "q3_digest_hora": "21:00",
     "q3_digest_cadencia_horas": 48,
-    "check_interval_min": 60
+    "check_interval_min": 60,
+    "micro_verif_margen_dias": 1.0,
+    "micro_verif_margen_unidades": 2.0,
+    "token_ttl_horas": 72
   },
   "boletas": {
     "tolerancia_redondeo_soles": 0.20,

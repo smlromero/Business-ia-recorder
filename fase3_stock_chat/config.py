@@ -40,6 +40,9 @@ class StockSettings:
     q3_digest_hora: str = "21:00"
     q3_digest_cadencia_horas: int = 48
     check_interval_min: int = 60
+    micro_verif_margen_dias: float = 1.0
+    micro_verif_margen_unidades: float = 2.0
+    token_ttl_horas: int = 72
 
 
 @dataclass
@@ -172,6 +175,9 @@ def validate_phase3_config(cfg: Phase3Config) -> Phase3Config:
         )
     cfg.stock.q3_digest_cadencia_horas = max(1, int(cfg.stock.q3_digest_cadencia_horas))
     cfg.stock.check_interval_min = max(1, int(cfg.stock.check_interval_min))
+    cfg.stock.micro_verif_margen_dias = max(0.0, float(cfg.stock.micro_verif_margen_dias))
+    cfg.stock.micro_verif_margen_unidades = max(0.0, float(cfg.stock.micro_verif_margen_unidades))
+    cfg.stock.token_ttl_horas = max(1, int(cfg.stock.token_ttl_horas))
 
     cfg.boletas.tolerancia_redondeo_soles = max(0.0, float(cfg.boletas.tolerancia_redondeo_soles))
     cfg.boletas.tolerancia_egreso_soles = max(0.0, float(cfg.boletas.tolerancia_egreso_soles))
