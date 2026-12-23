@@ -1,34 +1,26 @@
-# Business-ia-recorder
+# Negocio-IA
 
-Sistema ligero para capturar video y audio en caja con una cámara **TP-Link Tapo C210** en una laptop Windows (4 GB RAM), respaldar bloques en **Google Drive** y analizar ventas con **Gemini + Google Sheets**.
+Sistema de analisis de operaciones en caja (Python) y futura gestion de inventario y consultas por chat. Procesa los bloques de video respaldados en Google Drive por **`DRIVE-grabador`** (repositorio separado para la captura en Windows/C#) utilizando la API de **Gemini**.
 
-## Estado del proyecto
+La integracion entre ambos repositorios ocurre unicamente a traves de Google Drive segun `docs/CONTRATO_ARCHIVOS.md`.
 
-### Fase 1: Captura automática + Respaldo en Google Drive (En producción)
-- **Grabación (`TapoGrabador.exe`):** H.264 2K + `AAC` con `FFmpeg` (~39 MB RAM), sin recodificar.
-- **Horarios:** L-V `05:30–22:30`; Sáb y Dom `24 horas` (bloques de 30 min).
-- **Drive (`rclone`):** sube bloques, sincroniza `indice_general.csv` + `indice_YYYY-MM-DD.csv` y retiene 7 días.
-- **Panel (`TapoPanel.exe`):** WinForms en español + VLC (`--live` / `--live-lite`).
+## Estado de fases
+- **Fase 1 (repositorio separado `DRIVE-grabador`):** captura H.264 2K + AAC desde camara TP-Link Tapo C210 y respaldo en Google Drive.
+- **Fase 2 (en produccion en OCI ARM - `fase2_analizador/`):** analisis Audio-First + multi-modelo Free con fallback, resiliencia ante errores 503/429/PyAV y registro en Google Sheets (`Control_Negocio_IA`).
+- **Fase 3 (en diseno - `docs/SPEC_FASE3_STOCK_CHAT.md`):** base SQLite con Kardex, alertas automaticas de stock con Matriz de Eisenhower, carga por fotos de boletas/facturas y consultas bajo demanda por Telegram (preparado para migrar a WhatsApp Cloud API).
 
-### Fase 2: Analizador Audio-First + Multi-Modelo en OCI ARM (En producción)
-- **Google Sheet `Control_Negocio_IA`:** `Movimientos_Caja`, `Catalogo_Detectado`, `Resumen_Diario` y `Videos_Procesados`.
-- **Audio-First (`motion_filter.py`):** sin ROI; PyAV tolerante a paquetes corruptos, filtra micro-clips `< 1 min` y crea MP3 `16 kbps`.
-- **Flujo híbrido (`analyzer.py`):** Paso 1 agrupa `2 h` / `65 min` (`AUDIO_DIRECTO` si todo está claro); Paso 2 verifica dudas en lotes dinámicos (`<= 10 clips` / `360 s` / `9.5 MB`).
-- **Resiliencia (`gemini_client.py`):** rotación Free por modelo, `FASE2_FORCE_FREE_ONLY`, `Paid Flex` opcional, timeout `300 s`, reintentos `25 s + 180 s` y caché Paso 1.
+## Estructura del repositorio
+- `fase2_analizador/` - Motor de analisis, cliente multi-modelo, filtro de audio/video, sincronizacion Drive/Sheets y orquestador `--watch`.
+- `tests/` - Suite de pruebas unitarias offline.
+- `docs/CONTRATO_ARCHIVOS.md` - Contrato de carpetas, nombres MP4 y columnas CSV con `DRIVE-grabador`.
+- `docs/SPEC_AUTOMATIZACION_FASE2.md` - Especificacion de automatizacion de Fase 2.
+- `docs/SPEC_FASE3_STOCK_CHAT.md` - Especificacion de Fase 3 (stock, boletas y chat).
+- `fase2_config.example.json` - Plantilla de configuracion sin secretos.
+- `AGENTS.md` - Arquitectura vigente, reglas operativas y pendientes conocidos.
 
-## Archivos principales
-- `TapoCommon.cs`, `TapoGrabador.cs`, `TapoPanel.cs`, `config.example.json`, `build.ps1` — Fase 1 (Windows).
-- `fase2_analizador/` — Módulo Python Fase 2 (ver [fase2_analizador/README.md](fase2_analizador/README.md)).
-- `fase2_config.example.json` y `docs/SPEC_AUTOMATIZACION_FASE2.md` — Plantilla y spec de Fase 2.
-- `tests/` — Suite offline (`52` tests).
-- `AGENTS.md` — Memoria técnica del proyecto.
+## Uso y pruebas
+1. Copia `fase2_config.example.json` a `fase2_config.json` (o usa variables de entorno en `fase2.env`); nunca subas credenciales a Git.
+2. Revisa `fase2_analizador/README.md` para los detalles de ejecucion y configuracion en OCI ARM.
+3. Ejecuta las pruebas offline:
 
-## Ejecución rápida
-```powershell
-.\build.ps1 -Deploy # Fase 1 (Windows)
-```
-```bash
-python3 -m fase2_analizador --dry-run --limit 4
-python3 -m fase2_analizador --run-cycle
-python3 -m fase2_analizador --watch
-```
+        python -m unittest discover -s tests -v

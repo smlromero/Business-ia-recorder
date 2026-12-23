@@ -39,3 +39,10 @@ indice_*.csv
 estado_actual.json
 stop.signal
 *.lock
+
+# Fase 3 (SQLite, configuracion y variables)
+fase3_config.json
+*.env
+data/*.db
+data/*.db-wal
+data/*.db-shm
