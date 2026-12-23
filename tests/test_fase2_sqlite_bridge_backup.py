@@ -357,21 +357,28 @@ class TestFase2SqliteBridge(unittest.TestCase):
                 sqlite_bridge_enabled=True,
                 sqlite_db_path=str(db_path),
             )
-            fake_row = SimpleNamespace(
+            fake_row = analyzer.IndexVideoRow(
                 fecha="2026-12-23",
                 hora_inicio="10:00:00",
                 hora_fin="10:30:00",
                 duracion_min=30.0,
                 tamano_mb=10.0,
+                calidad="1080p",
+                audio="OK",
                 archivo="caja_dry.mp4",
+                ruta_completa="2026-12-23/caja_dry.mp4",
                 subido_drive="SI",
                 analizado_ia="NO",
             )
-            fake_pv = SimpleNamespace(
+            fake_pv = analyzer.PreparedVideo(
                 row=fake_row,
-                duration_sec=1800.0,
-                active_minutes=30.0,
+                video_dir=Path(tmp),
+                video_path=Path(tmp) / "caja_dry.mp4",
                 audio=SimpleNamespace(status="OK"),
+                duration_sec=1800.0,
+                actual_dur_min=30.0,
+                active_minutes=30.0,
+                start_dt=datetime(2026, 12, 23, 10, 0, 0),
             )
             fake_drive = SimpleNamespace(read_index_general=lambda _wd: ("id", [fake_row], ""))
             fake_sheets = SimpleNamespace(load_processed_videos=lambda: set(), load_catalog=lambda: [])
