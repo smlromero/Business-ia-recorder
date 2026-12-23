@@ -1,0 +1,12 @@
+[Unit]
+Description=Backup rotativo diario SQLite (Negocio-IA Fase 3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Business-ia-recorder
+EnvironmentFile=-/home/ubuntu/credenciales/fase3.env
+ExecStart=/home/ubuntu/Business-ia-recorder/.venv/bin/python3 -m fase3_stock_chat --backup
+Nice=10

@@ -1,0 +1,11 @@
+[Unit]
+Description=Temporizador diario de backup SQLite (Negocio-IA Fase 3)
+
+[Timer]
+# 09:15 UTC = 04:15 America/Lima (fuera de la ventana critica 03:20-03:45 de Fase 2)
+OnCalendar=*-*-* 09:15:00 UTC
+Persistent=true
+Unit=fase3-backup.service
+
+[Install]
+WantedBy=timers.target

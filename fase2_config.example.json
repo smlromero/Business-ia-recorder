@@ -42,5 +42,7 @@
   "maxFileRetries": 3,
   "logsDir": "logs",
   "minVideoDurationMin": 1.0,
-  "tempDir": ""
+  "tempDir": "",
+  "sqliteBridgeEnabled": false,
+  "sqliteDbPath": "data/negocio.db"
 }

@@ -67,6 +67,7 @@ from .prompt_builder import (
     parse_hms_seconds,
 )
 from .sheets_store import SheetsStore
+from .sqlite_bridge import sync_video_events_to_sqlite
 from .orchestrator import (
     LockAcquisitionError,
     ProcessLock,
@@ -411,6 +412,14 @@ def _process_video_direct_clips(
         ]
     )
     drive.mark_video_analyzed(pv.row.fecha, pv.row.archivo, pv.video_dir, status="SI")
+    sync_video_events_to_sqlite(
+        cfg,
+        archivo=pv.row.archivo,
+        fecha=pv.row.fecha,
+        hora_inicio_bloque=pv.row.hora_inicio,
+        clean_events=clean_events,
+        catalog=updated_catalog,
+    )
     print(f"  Completado [{pv.row.archivo}]: {len(movement_rows)} movimiento(s) guardados en Control_Negocio_IA.")
     return updated_catalog
 
@@ -946,6 +955,14 @@ def _process_hybrid_group(
             ]
         )
         drive.mark_video_analyzed(pv.row.fecha, pv.row.archivo, pv.video_dir, status="SI")
+        sync_video_events_to_sqlite(
+            cfg,
+            archivo=pv.row.archivo,
+            fecha=pv.row.fecha,
+            hora_inicio_bloque=pv.row.hora_inicio,
+            clean_events=clean_ev,
+            catalog=catalog,
+        )
         touched_dates.add(pv.row.fecha)
         total_movements_group += len(movement_rows)
         print(f"  Guardado [{pv.row.archivo}]: {len(movement_rows)} movimiento(s).")
