@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -19,12 +20,17 @@ from fase2_analizador.config import (
     load_config,
     resolve_lane_models,
 )
+from fase2_analizador.drive_sync import IndexVideoRow
 from fase2_analizador.gemini_client import (
     GeminiClientError,
     analyze_audio_group,
+    analyze_video_clip,
+    build_generate_content_payload,
     get_free_circuit_breaker,
     reset_free_circuit_breaker,
 )
+from fase2_analizador.orchestrator import LockAcquisitionError, ProcessLock, split_lanes
+from fase2_analizador.sheets_store import SheetsStore
 from fase2_analizador.prompt_builder import (
     AUDIO_STEP1_RESPONSE_SCHEMA,
     STEP1_AUDIO_DIRECT_BOOLEANS,
@@ -90,6 +96,7 @@ class TestGeminiFilesApiAndPacificReset(unittest.TestCase):
             if method == "POST":
                 events_log.append("generate")
                 self.assertIn("file_data", payload["contents"][0]["parts"][0])
+                self.assertNotIn("mediaProcessing", payload["contents"][0]["parts"][0])
                 return {
                     "candidates": [{"content": {"parts": [{"text": '{"eventos": []}'}]}}],
                     "usageMetadata": {"promptTokenCount": 12345, "candidatesTokenCount": 50},
@@ -128,6 +135,99 @@ class TestGeminiFilesApiAndPacificReset(unittest.TestCase):
         cb.mark_daily_exhausted("RPD", model="gemini-4-helium", now_dt=dt_before)
         self.assertTrue(cb.is_model_exhausted("gemini-4-helium", now_dt=dt_before))
         self.assertFalse(cb.is_model_exhausted("gemini-4-helium", now_dt=dt_after))
+
+    def test_video_files_api_includes_static_media_processing_and_falls_back_on_400(self) -> None:
+        vid_payload = build_generate_content_payload(
+            model="gemini-4-helium",
+            file_uri="https://example.invalid/files/vid1",
+            mime_type="video/mp4",
+            user_prompt="usr",
+            video_fps=1.0,
+        )
+        vid_part = vid_payload["contents"][0]["parts"][0]
+        self.assertEqual(vid_part.get("mediaProcessing"), "STATIC")
+        self.assertEqual(vid_part.get("videoMetadata"), {"fps": 1.0})
+
+        vid_no_fps = build_generate_content_payload(
+            model="gemini-4-helium",
+            file_uri="https://example.invalid/files/vid2",
+            mime_type="video/mp4",
+            user_prompt="usr",
+            video_fps=None,
+        )
+        vid_no_fps_part = vid_no_fps["contents"][0]["parts"][0]
+        self.assertEqual(vid_no_fps_part.get("mediaProcessing"), "STATIC")
+        self.assertNotIn("videoMetadata", vid_no_fps_part)
+
+        aud_payload = build_generate_content_payload(
+            model="gemini-3.6-flash",
+            file_uri="https://example.invalid/files/aud1",
+            mime_type="audio/mpeg",
+            user_prompt="usr",
+            video_fps=1.0,
+        )
+        aud_part = aud_payload["contents"][0]["parts"][0]
+        self.assertNotIn("mediaProcessing", aud_part)
+        self.assertNotIn("videoMetadata", aud_part)
+
+        for err_msg, err_body in (
+            (
+                'Error HTTP 400: Invalid JSON payload received. Unknown name "mediaProcessing"',
+                'Unknown name "mediaProcessing"',
+            ),
+            ("Error HTTP 400", 'invalid argument: "media_processing" is not supported'),
+        ):
+            events_log: list[str] = []
+            post_payloads: list[dict] = []
+
+            def fake_upload(file_path, mime_type, api_key, display_name=None, timeout=300):
+                events_log.append(f"upload:{mime_type}")
+                return {"name": "files/vid123", "state": "ACTIVE", "uri": "https://example.invalid/files/vid123"}
+
+            def fake_native_json(method, url, api_key, payload=None, timeout=300):
+                if method == "POST":
+                    events_log.append("generate")
+                    post_payloads.append(json.loads(json.dumps(payload)))
+                    if len(post_payloads) == 1:
+                        raise GeminiClientError(err_msg, status_code=400, body=err_body)
+                    return {
+                        "candidates": [{"content": {"parts": [{"text": '{"eventos": []}'}]}}],
+                        "usageMetadata": {"promptTokenCount": 4321, "candidatesTokenCount": 12},
+                    }
+                if method == "DELETE":
+                    events_log.append("delete")
+                    return {}
+                raise AssertionError(f"Método inesperado: {method}")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                big_mp4 = Path(tmp) / "lote_carril2.mp4"
+                big_mp4.write_bytes(b"0" * (1024 * 1024 + 512))
+                with patch.dict(os.environ, {"GEMINI_FREE_API_KEY": "fk"}, clear=True), patch(
+                    "fase2_analizador.gemini_client.upload_gemini_file", side_effect=fake_upload
+                ), patch(
+                    "fase2_analizador.gemini_client._http_gemini_native_json", side_effect=fake_native_json
+                ), patch("fase2_analizador.gemini_client.time.sleep"):
+                    res = analyze_video_clip(
+                        file_path=big_mp4,
+                        prompt="usr",
+                        response_schema=AUDIO_STEP1_RESPONSE_SCHEMA,
+                        model="gemini-4-helium",
+                        free_models=["gemini-4-helium"],
+                        allow_paid_fallback=False,
+                        files_api_threshold_mb=0.5,
+                        video_fps=1.0,
+                        return_meta=True,
+                    )
+
+            self.assertEqual(res.usage["promptTokenCount"], 4321)
+            self.assertEqual(events_log, ["upload:video/mp4", "generate", "generate", "delete"])
+            self.assertEqual(len(post_payloads), 2)
+            first_part = post_payloads[0]["contents"][0]["parts"][0]
+            second_part = post_payloads[1]["contents"][0]["parts"][0]
+            self.assertEqual(first_part.get("mediaProcessing"), "STATIC")
+            self.assertEqual(first_part.get("videoMetadata"), {"fps": 1.0})
+            self.assertNotIn("mediaProcessing", second_part)
+            self.assertEqual(second_part.get("videoMetadata"), {"fps": 1.0})
 
 
 class TestStep1StrictValidation(unittest.TestCase):
@@ -254,6 +354,142 @@ class TestVisualQueueAndAntiMixValidation(unittest.TestCase):
         )
         self.assertFalse(bad_ok)
         self.assertIn("timestamp_supera_duracion_clip", bad_reason)
+
+
+def _import_analyzer_helpers():
+    """Importa `analyzer.py` tolerando entornos sin PyAV/Pillow."""
+    try:
+        from fase2_analizador import analyzer
+
+        return analyzer
+    except ModuleNotFoundError:
+        stub_av = SimpleNamespace(error=SimpleNamespace(InvalidDataError=Exception, FFmpegError=Exception))
+        stub_pil = SimpleNamespace(
+            Image=SimpleNamespace(),
+            ImageDraw=SimpleNamespace(),
+            ImageFont=SimpleNamespace(),
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "av": stub_av,
+                "PIL": stub_pil,
+                "PIL.Image": stub_pil.Image,
+                "PIL.ImageDraw": stub_pil.ImageDraw,
+                "PIL.ImageFont": stub_pil.ImageFont,
+            },
+        ):
+            from fase2_analizador import analyzer
+
+            return analyzer
+
+
+class TestProcesadoPaso1Filtering(unittest.TestCase):
+    def test_procesado_paso1_row_presence_excludes_video_from_lanes_and_cli_targets(self) -> None:
+        analyzer = _import_analyzer_helpers()
+        store = SheetsStore("dummy-sheet", backend="cli")
+        seen_ranges: list[str] = []
+
+        def fake_read_range(range_a1: str):
+            seen_ranges.append(range_a1)
+            return [
+                ["hoy_proc.mp4"],
+                ["hoy_paso1.mp4"],
+                ["ayer_paso1.mp4"],
+                ["hoy_sin_mov.mp4"],
+                ["hist_omitido.mp4"],
+            ]
+
+        with patch.object(store, "read_range", side_effect=fake_read_range):
+            processed = store.load_processed_videos()
+
+        self.assertEqual(seen_ranges, ["Videos_Procesados!A2:A"])
+        self.assertIn("hoy_paso1.mp4", processed)
+        self.assertIn("ayer_paso1.mp4", processed)
+
+        rows = [
+            IndexVideoRow(
+                fecha="2026-12-20",
+                hora_inicio="08:00:00",
+                hora_fin="08:30:00",
+                duracion_min=30.0,
+                tamano_mb=100.0,
+                calidad="2K",
+                audio="OK",
+                archivo="hoy_paso1.mp4",
+                ruta_completa="2026-12-20/hoy_paso1.mp4",
+                subido_drive="SI",
+                analizado_ia="NO",
+            ),
+            IndexVideoRow(
+                fecha="2026-12-19",
+                hora_inicio="09:00:00",
+                hora_fin="09:30:00",
+                duracion_min=30.0,
+                tamano_mb=100.0,
+                calidad="2K",
+                audio="OK",
+                archivo="ayer_paso1.mp4",
+                ruta_completa="2026-12-19/ayer_paso1.mp4",
+                subido_drive="SI",
+                analizado_ia="NO",
+            ),
+            IndexVideoRow(
+                fecha="2026-12-20",
+                hora_inicio="10:00:00",
+                hora_fin="10:30:00",
+                duracion_min=30.0,
+                tamano_mb=100.0,
+                calidad="2K",
+                audio="OK",
+                archivo="hoy_nuevo.mp4",
+                ruta_completa="2026-12-20/hoy_nuevo.mp4",
+                subido_drive="SI",
+                analizado_ia="NO",
+            ),
+        ]
+
+        lane1, lane2 = split_lanes(
+            rows=rows,
+            processed_videos=processed,
+            operational_date="2026-12-20",
+        )
+        self.assertEqual([r.archivo for r in lane1], ["hoy_nuevo.mp4"])
+        self.assertEqual(lane2, [])
+
+        cli_targets = analyzer._select_target_videos(
+            index_rows=rows,
+            processed_sheet=processed,
+            cfg=AnalyzerConfig(),
+            target_file=None,
+            force=False,
+            limit=None,
+            min_duration_override=None,
+        )
+        self.assertEqual([r.archivo for r in cli_targets], ["hoy_nuevo.mp4"])
+
+        forced_targets = analyzer._select_target_videos(
+            index_rows=rows,
+            processed_sheet=processed,
+            cfg=AnalyzerConfig(),
+            target_file=None,
+            force=True,
+            limit=None,
+            min_duration_override=None,
+        )
+        self.assertEqual(
+            [r.archivo for r in forced_targets],
+            ["hoy_paso1.mp4", "ayer_paso1.mp4", "hoy_nuevo.mp4"],
+        )
+
+    def test_orchestrator_lock_symbols_restored_and_functional(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "fase2.lock"
+            with ProcessLock(lock_path):
+                with self.assertRaises(LockAcquisitionError):
+                    with ProcessLock(lock_path):
+                        pass
+            self.assertFalse(lock_path.exists())
 
 
 if __name__ == "__main__":

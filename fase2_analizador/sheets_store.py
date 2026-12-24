@@ -281,6 +281,7 @@ class SheetsStore:
                 pass
 
     def load_processed_videos(self) -> Set[str]:
+        """Devuelve los nombres de archivo ya registrados en `Videos_Procesados!A2:A` (filtro por presencia de fila: excluye `PROCESADO`, `PROCESADO_PASO1`, `SIN_MOVIMIENTO`, `ERROR_ARCHIVO` y `OMITIDO_HISTORICO`)."""
         rows = self.read_range("Videos_Procesados!A2:A")
         return {str(r[0]).strip() for r in rows if r and str(r[0]).strip()}
 

@@ -546,6 +546,7 @@ def build_generate_content_payload(
     use_strict_schema: bool = True,
     use_thinking: bool = True,
     use_video_metadata: bool = True,
+    use_media_processing: bool = True,
 ) -> Dict[str, Any]:
     """Construye payload nativo para `generateContent` usando `file_data` de Files API."""
     model_clean = (model or "gemini-3.6-flash").strip()
@@ -555,8 +556,11 @@ def build_generate_content_payload(
             "mime_type": mime_type,
         }
     }
-    if mime_type.startswith("video/") and video_fps is not None and use_video_metadata:
-        file_part["videoMetadata"] = {"fps": float(video_fps)}
+    if mime_type.startswith("video/"):
+        if use_media_processing:
+            file_part["mediaProcessing"] = "STATIC"
+        if video_fps is not None and use_video_metadata:
+            file_part["videoMetadata"] = {"fps": float(video_fps)}
 
     gen_cfg: Dict[str, Any] = {"responseMimeType": "application/json"}
     if response_schema is not None and use_strict_schema:
@@ -1194,6 +1198,7 @@ def _call_generate_content_with_files_api(
             use_strict = response_schema is not None
             use_thinking = True
             use_video_metadata = mime_type.startswith("video/") and video_fps is not None
+            use_media_processing = mime_type.startswith("video/")
             attempt = 0
 
             url = f"{GEMINI_API_BASE_URL}/models/{r_model}:generateContent"
@@ -1210,6 +1215,7 @@ def _call_generate_content_with_files_api(
                     use_strict_schema=use_strict,
                     use_thinking=use_thinking,
                     use_video_metadata=use_video_metadata,
+                    use_media_processing=use_media_processing,
                 )
                 if r_src == "free":
                     breaker.record_free_attempt()
@@ -1247,8 +1253,11 @@ def _call_generate_content_with_files_api(
                     )
                 except GeminiClientError as exc:
                     last_exc = exc
-                    low_msg = str(exc).lower()
+                    low_msg = f"{exc} {getattr(exc, 'body', '')}".lower()
                     if exc.status_code == 400:
+                        if use_media_processing and ("mediaprocessing" in low_msg or "media_processing" in low_msg):
+                            use_media_processing = False
+                            continue
                         if use_video_metadata and ("videometadata" in low_msg or "fps" in low_msg):
                             use_video_metadata = False
                             continue
