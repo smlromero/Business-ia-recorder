@@ -873,7 +873,7 @@ def _drain_carril2_visual_queue(
         print(f"  [Carril 2 - Cola] {reason}")
         return catalog, 0
 
-    visual_model, visual_free_models, _, _ = resolve_lane_models(cfg)
+    _, _, visual_model, visual_free_models = resolve_lane_models(cfg)
     if gemini_client is not None and gemini_client.is_free_rpd_exhausted(visual_free_models):
         print(
             f"  [Carril 2 - Cola] {reason} | RPD Free agotado para {visual_free_models}; "
