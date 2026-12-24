@@ -10,7 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 from fase2_analizador.config import (
@@ -22,6 +22,7 @@ from fase2_analizador.config import (
 )
 from fase2_analizador.drive_sync import IndexVideoRow
 from fase2_analizador.gemini_client import (
+    GeminiCallResult,
     GeminiClientError,
     analyze_audio_group,
     analyze_video_clip,
@@ -401,6 +402,100 @@ class TestVisualQueueAndAntiMixValidation(unittest.TestCase):
         )
         self.assertTrue(ok_zero)
         self.assertEqual((s_zero, e_zero), (5.0, 10.0))
+
+    def test_drain_carril2_uses_visual_model_and_visual_free_models(self) -> None:
+        analyzer = _import_analyzer_helpers()
+        cfg = AnalyzerConfig()
+        expected_visual_free_models = [
+            "gemini-4-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cached_clip = tmp_path / "clip_cache.mp4"
+            cached_clip.write_bytes(b"fake-mp4")
+            queue_store = VisualQueueStore(tmp_path / "cola_carril2.json", dry_run=False)
+            clip = QueuedVisualClip(
+                clip_uid=compute_clip_uid("video_c2.mp4", "2026-12-20", 10.0, 40.0),
+                archivo_origen="video_c2.mp4",
+                inicio_s=10.0,
+                fin_s=40.0,
+                duracion_s=30.0,
+                op_date="2026-12-20",
+                bloque_metadata={
+                    "fecha_video": "2026-12-20",
+                    "hora_inicio_bloque": "10:00:00",
+                    "segmento_id": "S1",
+                    "cached_clip_path": str(cached_clip),
+                },
+                encolado_en="2026-12-20T10:05:00-05:00",
+            )
+            queue_store.enqueue([clip])
+
+            gemini_client_exhausted = MagicMock()
+            gemini_client_exhausted.is_free_rpd_exhausted.return_value = True
+            out_catalog_ex, removed_ex = analyzer._drain_carril2_visual_queue(
+                cfg=cfg,
+                drive=MagicMock(),
+                sheets=MagicMock(),
+                catalog=[],
+                work_dir=tmp_path / "work_exhausted",
+                queue_store=queue_store,
+                gemini_client=gemini_client_exhausted,
+                force_flush=True,
+                dry_run=False,
+            )
+            self.assertEqual(out_catalog_ex, [])
+            self.assertEqual(removed_ex, 0)
+            gemini_client_exhausted.is_free_rpd_exhausted.assert_called_once_with(expected_visual_free_models)
+            gemini_client_exhausted.analyze_video_clip.assert_not_called()
+            self.assertEqual(len(queue_store.load()), 1)
+
+            gemini_client = MagicMock()
+            gemini_client.is_free_rpd_exhausted.return_value = False
+            gemini_client.analyze_video_clip.return_value = GeminiCallResult(
+                data={"eventos": []},
+                model_used="gemini-4-helium",
+                tier_used="standard",
+                key_source="free",
+                usage={"promptTokenCount": 123},
+            )
+
+            def fake_build_concat(segments, out_path, **kwargs):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"fake-batch-mp4")
+                cursor = 0.0
+                for seg in segments:
+                    dur = max(0.5, float(seg.orig_end_sec) - float(seg.orig_start_sec))
+                    seg.batch_start_sec = cursor
+                    seg.batch_end_sec = cursor + dur
+                    cursor = seg.batch_end_sec
+                return out_path, segments
+
+            with patch.object(analyzer, "build_concat_visual_batch", side_effect=fake_build_concat):
+                out_catalog, removed = analyzer._drain_carril2_visual_queue(
+                    cfg=cfg,
+                    drive=MagicMock(),
+                    sheets=MagicMock(),
+                    catalog=[],
+                    work_dir=tmp_path / "work",
+                    queue_store=queue_store,
+                    gemini_client=gemini_client,
+                    force_flush=True,
+                    dry_run=False,
+                )
+
+            self.assertEqual(out_catalog, [])
+            self.assertEqual(removed, 1)
+            self.assertEqual(len(queue_store.load()), 0)
+            gemini_client.is_free_rpd_exhausted.assert_called_once_with(expected_visual_free_models)
+            gemini_client.analyze_video_clip.assert_called_once()
+            call_kwargs = gemini_client.analyze_video_clip.call_args.kwargs
+            self.assertEqual(call_kwargs["model"], "gemini-4-helium")
+            self.assertEqual(call_kwargs["free_models"], expected_visual_free_models)
 
 
 def _import_analyzer_helpers():
