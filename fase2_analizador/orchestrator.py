@@ -18,9 +18,7 @@ PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
 
 class SchedulePhase(str, Enum):
-    DAY_FREE_ONLY = "DAY_FREE_ONLY"
-    GOLDEN_FLUSH_FREE = "GOLDEN_FLUSH_FREE"
-    RESCUE_PAID_FLEX = "RESCUE_PAID_FLEX"
+    FREE_ONLY_24_7 = "FREE_ONLY_24_7"
 
 
 @dataclass
@@ -38,13 +36,12 @@ def _to_lima(dt: datetime) -> datetime:
     return dt.astimezone(LIMA_TZ)
 
 
-def get_operational_date(now_lima: datetime, sla_deadline: str = "03:45") -> str:
-    """Devuelve YYYY-MM-DD operativo: si hora local < sla_deadline, corresponde al día anterior."""
-    local_dt = _to_lima(now_lima)
-    hhmm = local_dt.strftime("%H:%M")
-    if hhmm < sla_deadline:
-        return (local_dt.date() - timedelta(days=1)).isoformat()
-    return local_dt.date().isoformat()
+def get_operational_date(now_lima: datetime, video_fecha: Optional[str] = None) -> str:
+    """Devuelve YYYY-MM-DD según la fecha calendario de grabación en America/Lima (corte 00:00)."""
+    cleaned_fecha = str(video_fecha or "").strip()
+    if cleaned_fecha:
+        return cleaned_fecha
+    return _to_lima(now_lima).date().isoformat()
 
 
 def get_pacific_quota_day(now_dt: datetime) -> str:
@@ -53,31 +50,18 @@ def get_pacific_quota_day(now_dt: datetime) -> str:
     return aware.astimezone(PACIFIC_TZ).date().isoformat()
 
 
-def evaluate_schedule_phase(
-    now_lima: datetime,
-    sla_rescue_start: str = "03:20",
-    sla_deadline: str = "03:45",
-) -> SchedulePhase:
-    """Determina la fase diaria según el reinicio en Pacifico y la ventana de rescate SLA."""
-    local_dt = _to_lima(now_lima)
-    op_date = get_operational_date(local_dt, sla_deadline=sla_deadline)
-    pacific_date = get_pacific_quota_day(local_dt)
-
-    if pacific_date > op_date:
-        hhmm = local_dt.strftime("%H:%M")
-        if sla_rescue_start <= hhmm < sla_deadline:
-            return SchedulePhase.RESCUE_PAID_FLEX
-        return SchedulePhase.GOLDEN_FLUSH_FREE
-    return SchedulePhase.DAY_FREE_ONLY
+def evaluate_schedule_phase(now_lima: datetime) -> SchedulePhase:
+    """Operación continua 24/7 en modo Free-only (sin corte 03:20-03:45 ni rescate pago)."""
+    _ = _to_lima(now_lima)
+    return SchedulePhase.FREE_ONLY_24_7
 
 
 def split_lanes(
     rows: List[IndexVideoRow],
     processed_videos: Set[str],
     operational_date: str,
-    cutoff_time: str = "23:00",
 ) -> Tuple[List[IndexVideoRow], List[IndexVideoRow]]:
-    """Capa 1: filtra elegibles y separa Carril 1 (HOY < cutoff_time) de Carril 2 (BACKLOG)."""
+    """Capa 1: filtra elegibles y separa HOY (fecha == operational_date, 24 h) de BACKLOG."""
     lane1: List[IndexVideoRow] = []
     lane2: List[IndexVideoRow] = []
 
@@ -89,7 +73,7 @@ def split_lanes(
         if row.archivo in processed_videos:
             continue
 
-        if row.fecha == operational_date and row.hora_inicio < cutoff_time:
+        if row.fecha == operational_date:
             lane1.append(row)
         else:
             lane2.append(row)
@@ -114,84 +98,56 @@ def select_next_dispatch(
     lane1_rows: List[IndexVideoRow],
     lane2_rows: List[IndexVideoRow],
     now_lima: datetime,
-    phase: SchedulePhase,
-    group_hours: float = 2.0,
+    phase: SchedulePhase = SchedulePhase.FREE_ONLY_24_7,
+    group_hours: float = 1.5,
+    max_group_active_min: float = 95.0,
     max_wait_before_flush_min: int = 150,
     latest_lane1_upload_time: Optional[datetime] = None,
+    latest_video_activity_lima: Optional[datetime] = None,
+    daily_flush_time: str = "23:30",
+    inactivity_flush_min: int = 90,
     free_rpd_exhausted: bool = False,
 ) -> DispatchPlan:
-    """Planifica el siguiente despacho respetando prioridad de carriles y regla estricta de Paid."""
+    """Planifica paquetes de 90 min (tope 95 min) en modo Free-only 24/7 con flush diario/inactividad."""
+    _ = phase
     target_min = max(1.0, float(group_hours) * 60.0)
+    batch_cap_min = max(target_min, float(max_group_active_min))
     local_now = _to_lima(now_lima)
 
-    if phase in (SchedulePhase.GOLDEN_FLUSH_FREE, SchedulePhase.RESCUE_PAID_FLEX):
-        if lane1_rows:
-            allow_paid = phase == SchedulePhase.RESCUE_PAID_FLEX
-            if free_rpd_exhausted and not allow_paid:
-                return DispatchPlan(
-                    action="WAIT_FOR_RESET",
-                    lane="LANE_1_HOY",
-                    rows=[],
-                    allow_paid_fallback=False,
-                    reason="RPD Free agotado en ventana dorada; esperando rescate o reinicio.",
-                )
-            batch = _take_batch(lane1_rows, target_min)
-            return DispatchPlan(
-                action="DISPATCH",
-                lane="LANE_1_HOY",
-                rows=batch,
-                allow_paid_fallback=allow_paid,
-                reason=f"Flush Carril 1 en fase {phase.value}.",
-            )
-
-        if lane2_rows:
-            if free_rpd_exhausted:
-                return DispatchPlan(
-                    action="WAIT_FOR_RESET",
-                    lane="LANE_2_BACKLOG",
-                    rows=[],
-                    allow_paid_fallback=False,
-                    reason="RPD Free agotado; Carril 2 nunca usa Paid.",
-                )
-            batch = _take_batch(lane2_rows, target_min)
-            return DispatchPlan(
-                action="DISPATCH",
-                lane="LANE_2_BACKLOG",
-                rows=batch,
-                allow_paid_fallback=False,
-                reason="Carril 1 vacío; drenando Carril 2 en modo Free.",
-            )
-
-        return DispatchPlan(
-            action="IDLE",
-            lane="NONE",
-            rows=[],
-            allow_paid_fallback=False,
-            reason="Sin videos pendientes.",
-        )
-
-    # DAY_FREE_ONLY
     total_lane1_min = sum(r.duracion_min for r in lane1_rows)
     wait_exceeded = False
     if lane1_rows and latest_lane1_upload_time is not None:
         elapsed_min = (local_now - _to_lima(latest_lane1_upload_time)).total_seconds() / 60.0
         wait_exceeded = elapsed_min >= max_wait_before_flush_min
 
-    if lane1_rows and (total_lane1_min >= target_min or wait_exceeded):
+    inactivity_flush = False
+    if lane1_rows and inactivity_flush_min > 0 and latest_video_activity_lima is not None:
+        elapsed_inact = (local_now - _to_lima(latest_video_activity_lima)).total_seconds() / 60.0
+        inactivity_flush = elapsed_inact >= float(inactivity_flush_min)
+
+    daily_flush = False
+    clean_flush_time = str(daily_flush_time or "").strip()
+    if lane1_rows and clean_flush_time and local_now.strftime("%H:%M") >= clean_flush_time:
+        daily_flush = True
+
+    if lane1_rows and (total_lane1_min >= target_min or wait_exceeded or inactivity_flush or daily_flush):
         if free_rpd_exhausted:
             return DispatchPlan(
                 action="WAIT_FOR_RESET",
                 lane="LANE_1_HOY",
                 rows=[],
                 allow_paid_fallback=False,
-                reason="RPD Free agotado en DAY_FREE_ONLY; esperando reinicio Pacifico.",
+                reason="RPD Free agotado; esperando reset pasivo en America/Los_Angeles.",
             )
-        batch = _take_batch(lane1_rows, target_min)
-        reason = (
-            f"Paquete Carril 1 listo ({total_lane1_min:.1f} min >= {target_min:.1f} min)."
-            if total_lane1_min >= target_min
-            else f"Flush Carril 1 por timeout (>= {max_wait_before_flush_min} min)."
-        )
+        batch = _take_batch(lane1_rows, batch_cap_min)
+        if total_lane1_min >= target_min:
+            reason = f"Paquete 90 min listo ({total_lane1_min:.1f} min >= {target_min:.1f} min)."
+        elif daily_flush:
+            reason = f"Flush diario automático ({clean_flush_time}) para bloque parcial ({total_lane1_min:.1f} min)."
+        elif inactivity_flush:
+            reason = f"Flush por inactividad (>= {inactivity_flush_min} min) para bloque parcial ({total_lane1_min:.1f} min)."
+        else:
+            reason = f"Flush Carril 1 por espera máxima (>= {max_wait_before_flush_min} min)."
         return DispatchPlan(
             action="DISPATCH",
             lane="LANE_1_HOY",
@@ -207,15 +163,15 @@ def select_next_dispatch(
                 lane="LANE_2_BACKLOG",
                 rows=[],
                 allow_paid_fallback=False,
-                reason="RPD Free agotado; Carril 2 pausado hasta reinicio.",
+                reason="RPD Free agotado; backlog pausado hasta reset en America/Los_Angeles.",
             )
-        batch = _take_batch(lane2_rows, target_min)
+        batch = _take_batch(lane2_rows, batch_cap_min)
         return DispatchPlan(
             action="DISPATCH",
             lane="LANE_2_BACKLOG",
             rows=batch,
             allow_paid_fallback=False,
-            reason="Carril 1 acumulando; drenando Carril 2 en modo Free.",
+            reason="Drenando backlog de días anteriores en modo Free.",
         )
 
     return DispatchPlan(
@@ -223,7 +179,7 @@ def select_next_dispatch(
         lane="NONE",
         rows=[],
         allow_paid_fallback=False,
-        reason="Carril 1 acumulando y Carril 2 vacío.",
+        reason="Carril 1 acumulando hacia 90 min y sin backlog.",
     )
 
 
@@ -281,49 +237,6 @@ def validate_drive_file_ready(
     return True, "OK"
 
 
-class LockAcquisitionError(RuntimeError):
-    """Error lanzado cuando ya existe un archivo .lock activo de otra ejecución."""
-
-
-class ProcessLock:
-    """Context manager multiplataforma con creación atómica (`O_CREAT | O_EXCL`) para evitar paralelismo."""
-
-    def __init__(self, lock_path: Path) -> None:
-        self.lock_path = Path(lock_path)
-        self._acquired = False
-
-    def __enter__(self) -> "ProcessLock":
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-        try:
-            fd = os.open(str(self.lock_path), flags, 0o644)
-        except FileExistsError as exc:
-            raise LockAcquisitionError(
-                f"Ya existe una ejecución activa (candado ocupado: {self.lock_path})."
-            ) from exc
-        except OSError as exc:
-            raise LockAcquisitionError(
-                f"No se pudo adquirir el candado {self.lock_path}: {exc}"
-            ) from exc
-
-        try:
-            payload = f"pid={os.getpid()}\ntimestamp={datetime.now(timezone.utc).isoformat()}\n"
-            os.write(fd, payload.encode("utf-8"))
-        finally:
-            os.close(fd)
-
-        self._acquired = True
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if self._acquired:
-            try:
-                self.lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self._acquired = False
-
-
 def validate_local_video_integrity(video_path: Path) -> Tuple[bool, str]:
     """Capa 3: verifica con PyAV que el .mp4 local tenga pista de video legible y duración > 0."""
     if not video_path.is_file():
@@ -344,46 +257,3 @@ def validate_local_video_integrity(video_path: Path) -> Tuple[bool, str]:
         return False, f"Error abriendo video con PyAV: {exc}"
 
     return True, "OK"
-
-
-class LockAcquisitionError(RuntimeError):
-    """Error lanzado cuando ya existe un archivo .lock activo de otra ejecución."""
-
-
-class ProcessLock:
-    """Context manager multiplataforma con creación atómica (`O_CREAT | O_EXCL`) para evitar paralelismo."""
-
-    def __init__(self, lock_path: Path) -> None:
-        self.lock_path = Path(lock_path)
-        self._acquired = False
-
-    def __enter__(self) -> "ProcessLock":
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-        try:
-            fd = os.open(str(self.lock_path), flags, 0o644)
-        except FileExistsError as exc:
-            raise LockAcquisitionError(
-                f"Ya existe una ejecución activa (candado ocupado: {self.lock_path})."
-            ) from exc
-        except OSError as exc:
-            raise LockAcquisitionError(
-                f"No se pudo adquirir el candado {self.lock_path}: {exc}"
-            ) from exc
-
-        try:
-            payload = f"pid={os.getpid()}\ntimestamp={datetime.now(timezone.utc).isoformat()}\n"
-            os.write(fd, payload.encode("utf-8"))
-        finally:
-            os.close(fd)
-
-        self._acquired = True
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if self._acquired:
-            try:
-                self.lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self._acquired = False

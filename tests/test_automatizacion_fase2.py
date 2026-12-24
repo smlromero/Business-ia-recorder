@@ -65,49 +65,33 @@ def _make_row(
 
 
 class TestTimezoneAndOperationalDay(unittest.TestCase):
-    """1. Zonas horarias y día operativo (America/Lima vs America/Los_Angeles)."""
+    """1. Zonas horarias y día operativo 24/7 (America/Lima 00:00 vs America/Los_Angeles)."""
 
-    def test_pacific_day_change_nov_to_mar_pst(self) -> None:
-        # En enero (PST, UTC-8), medianoche Pacífico = 03:00 Lima (UTC-5).
-        dt_before = datetime(2026, 1, 15, 2, 59, tzinfo=LIMA_TZ)
-        dt_after = datetime(2026, 1, 15, 3, 5, tzinfo=LIMA_TZ)
-        self.assertEqual(evaluate_schedule_phase(dt_before), SchedulePhase.DAY_FREE_ONLY)
-        self.assertEqual(evaluate_schedule_phase(dt_after), SchedulePhase.GOLDEN_FLUSH_FREE)
+    def test_schedule_phase_is_always_free_only_24_7(self) -> None:
+        for hh, mm in ((0, 10), (2, 59), (3, 25), (3, 44), (14, 0), (23, 45)):
+            dt = datetime(2026, 12, 18, hh, mm, tzinfo=LIMA_TZ)
+            self.assertEqual(evaluate_schedule_phase(dt), SchedulePhase.FREE_ONLY_24_7)
 
-    def test_pacific_day_change_mar_to_nov_pdt(self) -> None:
-        # En julio (PDT, UTC-7), medianoche Pacífico = 02:00 Lima (UTC-5).
-        dt_before = datetime(2026, 7, 15, 1, 59, tzinfo=LIMA_TZ)
-        dt_after = datetime(2026, 7, 15, 2, 5, tzinfo=LIMA_TZ)
-        self.assertEqual(evaluate_schedule_phase(dt_before), SchedulePhase.DAY_FREE_ONLY)
-        self.assertEqual(evaluate_schedule_phase(dt_after), SchedulePhase.GOLDEN_FLUSH_FREE)
-
-    def test_get_operational_date_cutoff_0345(self) -> None:
-        dt_before = datetime(2026, 12, 18, 3, 44, tzinfo=LIMA_TZ)
-        dt_exact = datetime(2026, 12, 18, 3, 45, tzinfo=LIMA_TZ)
-        self.assertEqual(get_operational_date(dt_before), "2026-12-17")
-        self.assertEqual(get_operational_date(dt_exact), "2026-12-18")
-
-    def test_rescue_paid_flex_strict_window(self) -> None:
-        dt_319 = datetime(2026, 12, 18, 3, 19, tzinfo=LIMA_TZ)
-        dt_320 = datetime(2026, 12, 18, 3, 20, tzinfo=LIMA_TZ)
-        dt_344 = datetime(2026, 12, 18, 3, 44, tzinfo=LIMA_TZ)
-        dt_345 = datetime(2026, 12, 18, 3, 45, tzinfo=LIMA_TZ)
-        self.assertEqual(evaluate_schedule_phase(dt_319), SchedulePhase.GOLDEN_FLUSH_FREE)
-        self.assertEqual(evaluate_schedule_phase(dt_320), SchedulePhase.RESCUE_PAID_FLEX)
-        self.assertEqual(evaluate_schedule_phase(dt_344), SchedulePhase.RESCUE_PAID_FLEX)
-        self.assertEqual(evaluate_schedule_phase(dt_345), SchedulePhase.DAY_FREE_ONLY)
+    def test_get_operational_date_uses_lima_midnight_and_video_fecha(self) -> None:
+        dt_late = datetime(2026, 12, 17, 23, 59, tzinfo=LIMA_TZ)
+        dt_early = datetime(2026, 12, 18, 0, 1, tzinfo=LIMA_TZ)
+        dt_0330 = datetime(2026, 12, 18, 3, 30, tzinfo=LIMA_TZ)
+        self.assertEqual(get_operational_date(dt_late), "2026-12-17")
+        self.assertEqual(get_operational_date(dt_early), "2026-12-18")
+        self.assertEqual(get_operational_date(dt_0330), "2026-12-18")
+        self.assertEqual(get_operational_date(dt_0330, video_fecha="2026-12-17"), "2026-12-17")
 
 
 class TestLanesAndDispatch(unittest.TestCase):
-    """2. Dos carriles y despacho (split_lanes + select_next_dispatch)."""
+    """2. Dos carriles y despacho 90 min (split_lanes + select_next_dispatch)."""
 
-    def test_split_lanes_layer1_filters_and_separates(self) -> None:
+    def test_split_lanes_layer1_filters_and_separates_24h(self) -> None:
         rows = [
             _make_row(archivo="not_uploaded.mp4", subido_drive="PENDIENTE"),
             _make_row(archivo="already_ai.mp4", analizado_ia="SI"),
             _make_row(archivo="in_sheet.mp4"),
             _make_row(fecha="2026-12-18", hora_inicio="14:00:00", archivo="hoy_1400.mp4"),
-            _make_row(fecha="2026-12-18", hora_inicio="23:00:00", archivo="hoy_2300.mp4"),
+            _make_row(fecha="2026-12-18", hora_inicio="23:30:00", archivo="hoy_2330.mp4"),
             _make_row(fecha="2026-12-17", hora_inicio="18:00:00", archivo="ayer_1800.mp4"),
         ]
         lane1, lane2 = split_lanes(
@@ -115,101 +99,75 @@ class TestLanesAndDispatch(unittest.TestCase):
             processed_videos={"in_sheet.mp4"},
             operational_date="2026-12-18",
         )
-        self.assertEqual([r.archivo for r in lane1], ["hoy_1400.mp4"])
-        self.assertEqual([r.archivo for r in lane2], ["ayer_1800.mp4", "hoy_2300.mp4"])
+        self.assertEqual([r.archivo for r in lane1], ["hoy_1400.mp4", "hoy_2330.mp4"])
+        self.assertEqual([r.archivo for r in lane2], ["ayer_1800.mp4"])
 
-    def test_day_free_only_dispatches_lane1_on_2h_or_timeout_else_lane2(self) -> None:
+    def test_free_only_24_7_dispatches_lane1_on_90min_or_flush_else_lane2(self) -> None:
         now = datetime(2026, 12, 18, 15, 0, tzinfo=LIMA_TZ)
         lane1_short = [_make_row(duracion_min=30.0, archivo="l1_a.mp4")]
         lane2 = [_make_row(fecha="2026-12-17", duracion_min=30.0, archivo="l2_a.mp4")]
 
-        # Carril 1 < 2h y sin timeout -> despacha Carril 2 en Free
+        # Carril 1 < 90 min y sin timeout -> despacha backlog en Free
         plan_l2 = select_next_dispatch(
             lane1_rows=lane1_short,
             lane2_rows=lane2,
             now_lima=now,
-            phase=SchedulePhase.DAY_FREE_ONLY,
+            phase=SchedulePhase.FREE_ONLY_24_7,
             latest_lane1_upload_time=now - timedelta(minutes=30),
         )
         self.assertEqual(plan_l2.action, "DISPATCH")
         self.assertEqual(plan_l2.lane, "LANE_2_BACKLOG")
         self.assertFalse(plan_l2.allow_paid_fallback)
 
-        # Carril 1 >= 2h -> prioridad estricta sobre Carril 2, sin Paid
-        lane1_2h = [
+        # Carril 1 >= 90 min (3 videos de 30 min) -> prioridad sobre backlog, sin Paid
+        lane1_90m = [
             _make_row(hora_inicio=f"{10 + i}:00:00", duracion_min=30.0, archivo=f"l1_{i}.mp4")
-            for i in range(4)
+            for i in range(3)
         ]
         plan_l1 = select_next_dispatch(
-            lane1_rows=lane1_2h,
+            lane1_rows=lane1_90m,
             lane2_rows=lane2,
             now_lima=now,
-            phase=SchedulePhase.DAY_FREE_ONLY,
+            phase=SchedulePhase.FREE_ONLY_24_7,
         )
         self.assertEqual(plan_l1.action, "DISPATCH")
         self.assertEqual(plan_l1.lane, "LANE_1_HOY")
         self.assertFalse(plan_l1.allow_paid_fallback)
-        self.assertEqual(len(plan_l1.rows), 4)
+        self.assertEqual(len(plan_l1.rows), 3)
 
-        # Carril 1 < 2h pero supera maxWaitBeforeFlushMin (150 min) -> despacha Carril 1
-        plan_timeout = select_next_dispatch(
+        # Flush diario 23:30 para bloque parcial (< 90 min)
+        plan_flush = select_next_dispatch(
             lane1_rows=lane1_short,
-            lane2_rows=lane2,
-            now_lima=now,
-            phase=SchedulePhase.DAY_FREE_ONLY,
-            max_wait_before_flush_min=150,
-            latest_lane1_upload_time=now - timedelta(minutes=151),
+            lane2_rows=[],
+            now_lima=datetime(2026, 12, 18, 23, 35, tzinfo=LIMA_TZ),
+            phase=SchedulePhase.FREE_ONLY_24_7,
+            daily_flush_time="23:30",
         )
-        self.assertEqual(plan_timeout.action, "DISPATCH")
-        self.assertEqual(plan_timeout.lane, "LANE_1_HOY")
-        self.assertFalse(plan_timeout.allow_paid_fallback)
+        self.assertEqual(plan_flush.action, "DISPATCH")
+        self.assertEqual(plan_flush.lane, "LANE_1_HOY")
+        self.assertFalse(plan_flush.allow_paid_fallback)
 
-    def test_golden_flush_free_flushes_single_30min_block(self) -> None:
-        now = datetime(2026, 12, 18, 3, 10, tzinfo=LIMA_TZ)
-        lane1 = [_make_row(fecha="2026-12-17", duracion_min=30.0, archivo="l1_single.mp4")]
-        plan = select_next_dispatch(
-            lane1_rows=lane1,
+        # Flush por inactividad (>= 90 min desde el último video)
+        plan_inact = select_next_dispatch(
+            lane1_rows=lane1_short,
             lane2_rows=[],
             now_lima=now,
-            phase=SchedulePhase.GOLDEN_FLUSH_FREE,
+            phase=SchedulePhase.FREE_ONLY_24_7,
+            inactivity_flush_min=90,
+            latest_video_activity_lima=now - timedelta(minutes=95),
         )
-        self.assertEqual(plan.action, "DISPATCH")
-        self.assertEqual(plan.lane, "LANE_1_HOY")
-        self.assertFalse(plan.allow_paid_fallback)
-        self.assertEqual(len(plan.rows), 1)
-
-    def test_rescue_paid_flex_only_for_lane1_never_lane2(self) -> None:
-        now = datetime(2026, 12, 18, 3, 30, tzinfo=LIMA_TZ)
-        lane1 = [_make_row(fecha="2026-12-17", hora_inicio="22:00:00", archivo="l1.mp4")]
-        lane2 = [_make_row(fecha="2026-12-17", hora_inicio="23:00:00", archivo="l2_late.mp4")]
-
-        plan_l1 = select_next_dispatch(
-            lane1_rows=lane1,
-            lane2_rows=lane2,
-            now_lima=now,
-            phase=SchedulePhase.RESCUE_PAID_FLEX,
-        )
-        self.assertEqual(plan_l1.lane, "LANE_1_HOY")
-        self.assertTrue(plan_l1.allow_paid_fallback)
-
-        plan_l2 = select_next_dispatch(
-            lane1_rows=[],
-            lane2_rows=lane2,
-            now_lima=now,
-            phase=SchedulePhase.RESCUE_PAID_FLEX,
-        )
-        self.assertEqual(plan_l2.action, "DISPATCH")
-        self.assertEqual(plan_l2.lane, "LANE_2_BACKLOG")
-        self.assertFalse(plan_l2.allow_paid_fallback)
+        self.assertEqual(plan_inact.action, "DISPATCH")
+        self.assertEqual(plan_inact.lane, "LANE_1_HOY")
+        self.assertFalse(plan_inact.allow_paid_fallback)
 
     def test_free_rpd_exhausted_without_paid_returns_wait_for_reset(self) -> None:
         now = datetime(2026, 12, 18, 3, 10, tzinfo=LIMA_TZ)
-        lane1 = [_make_row(fecha="2026-12-17", archivo="l1.mp4")]
+        lane1 = [_make_row(fecha="2026-12-18", duracion_min=90.0, archivo="l1.mp4")]
         plan = select_next_dispatch(
             lane1_rows=lane1,
             lane2_rows=[],
             now_lima=now,
-            phase=SchedulePhase.GOLDEN_FLUSH_FREE,
+            phase=SchedulePhase.FREE_ONLY_24_7,
             free_rpd_exhausted=True,
         )
         self.assertEqual(plan.action, "WAIT_FOR_RESET")
@@ -341,57 +299,33 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
                 self.assertTrue(all(k == "free-key-1" for k in called_keys))
                 self.assertNotIn("paid-key-2", called_keys)
 
-    def test_group_503_long_retries_recover_and_skip_in_rescue_window(self) -> None:
+    def test_group_503_long_retries_recover_24_7(self) -> None:
         from zoneinfo import ZoneInfo
         from fase2_analizador.analyzer import _execute_group_with_503_retries
 
         tz_lima = ZoneInfo("America/Lima")
-
-        # (a) Fuera de ventana crítica (14:00): espera 180s, y al 2do intento recupera
         attempts = {"n": 0}
+
         def flaky_group():
             attempts["n"] += 1
             if attempts["n"] <= 1:
                 raise GeminiClientError("HTTP 503", status_code=503, body="Service Unavailable")
             return ["ok"]
 
-        class FixedDayDT(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return datetime(2026, 12, 19, 14, 0, 0, tzinfo=tz)
-
-        with patch("fase2_analizador.analyzer.datetime", FixedDayDT), patch(
-            "fase2_analizador.analyzer.time.sleep"
-        ) as mock_sleep:
-            res = _execute_group_with_503_retries(flaky_group, "grupo 1/1", tz_lima, "03:20", "03:45")
+        with patch("fase2_analizador.analyzer.time.sleep") as mock_sleep:
+            res = _execute_group_with_503_retries(flaky_group, "grupo 1/1", tz_lima)
         self.assertEqual(res, ["ok"])
         self.assertEqual(attempts["n"], 2)
         self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [180])
 
-        # (b) Si persiste tras 2 pausas largas, relanza GeminiClientError(503) para cierre limpio del ciclo
         def always_503():
             raise GeminiClientError("HTTP 503", status_code=503, body="Service Unavailable")
 
-        with patch("fase2_analizador.analyzer.datetime", FixedDayDT), patch(
-            "fase2_analizador.analyzer.time.sleep"
-        ) as mock_sleep:
+        with patch("fase2_analizador.analyzer.time.sleep") as mock_sleep:
             with self.assertRaises(GeminiClientError) as ctx:
-                _execute_group_with_503_retries(always_503, "grupo 1/1", tz_lima, "03:20", "03:45")
+                _execute_group_with_503_retries(always_503, "grupo 1/1", tz_lima)
         self.assertEqual(ctx.exception.status_code, 503)
         self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [180])
-
-        # (c) Dentro de ventana crítica 03:20-03:45 (03:25): omite pausas largas sin dormir
-        class FixedRescueDT(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return datetime(2026, 12, 19, 3, 25, 0, tzinfo=tz)
-
-        with patch("fase2_analizador.analyzer.datetime", FixedRescueDT), patch(
-            "fase2_analizador.analyzer.time.sleep"
-        ) as mock_sleep:
-            with self.assertRaises(GeminiClientError):
-                _execute_group_with_503_retries(always_503, "grupo 1/1", tz_lima, "03:20", "03:45")
-        mock_sleep.assert_not_called()
 
 
     def test_multi_model_free_rotation_on_503_and_rpd_and_force_free_only(self) -> None:
@@ -403,18 +337,21 @@ class TestGeminiClientPaidBlock(unittest.TestCase):
             os.environ,
             {
                 "FASE2_FORCE_FREE_ONLY": "true",
-                "FASE2_AUDIO_MODEL": "gemini-3.5-flash-lite",
-                "FASE2_AUDIO_FREE_MODELS": "gemini-3.5-flash-lite,gemini-3.8-flash",
-                "FASE2_VISUAL_MODEL": "gemini-3.8-flash",
-                "FASE2_VISUAL_FREE_MODELS": "gemini-3.8-flash,gemini-3.6-flash",
+                "FASE2_AUDIO_MODEL": "gemini-3.6-flash",
+                "FASE2_AUDIO_FREE_MODELS": "gemini-3.6-flash,gemini-3.8-flash",
+                "FASE2_VISUAL_MODEL": "gemini-4-helium",
+                "FASE2_VISUAL_FREE_MODELS": "gemini-4-helium,gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash",
                 "FASE2_PAID_MODEL": "gemini-3.8-flash",
             },
             clear=False,
         ):
             cfg = load_config()
             self.assertTrue(cfg.force_free_only)
-            self.assertEqual(cfg.audio_model, "gemini-3.5-flash-lite")
-            self.assertEqual(cfg.visual_free_models, ["gemini-3.8-flash", "gemini-3.6-flash"])
+            self.assertEqual(cfg.audio_model, "gemini-3.6-flash")
+            self.assertEqual(
+                cfg.visual_free_models,
+                ["gemini-4-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"],
+            )
             self.assertEqual(cfg.paid_model, "gemini-3.8-flash")
 
         seen_models = []
