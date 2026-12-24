@@ -286,7 +286,14 @@ def _build_movement_rows(
         )
         min_range = format_video_minute_range(offset_sec, seg_ini, seg_fin)
         monto = ev.get("monto_detectado")
-        monto_cell: Any = "" if monto is None else round(float(monto), 2)
+        if monto is None or isinstance(monto, bool) or (isinstance(monto, str) and not monto.strip()):
+            monto_cell: Any = ""
+        else:
+            try:
+                monto_num = float(monto)
+                monto_cell = round(monto_num, 2) if math.isfinite(monto_num) else ""
+            except (TypeError, ValueError):
+                monto_cell = ""
         try:
             cantidad_cell: Any = round(float(ev.get("cantidad", 1) or 1), 3)
         except (TypeError, ValueError):
@@ -294,8 +301,8 @@ def _build_movement_rows(
 
         movement_rows.append(
             [
-                fecha,
-                hora_exacta,
+                str(fecha).strip(),
+                str(hora_exacta).strip(),
                 str(ev.get("tipo_movimiento", "REVISAR")).upper(),
                 str(ev.get("producto", "Producto no identificado")).strip(),
                 cantidad_cell,

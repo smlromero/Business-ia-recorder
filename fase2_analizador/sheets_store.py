@@ -11,8 +11,64 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .google_backend import GoogleSheetsApiClient, resolve_google_backend
+from .google_backend import GoogleSheetsApiClient, resolve_google_backend, resolve_value_input_option
 from .prompt_builder import normalize_product_key
+
+
+def _coerce_sheet_str(value: Any) -> str:
+    """Convierte un valor de celda a `str` limpio sin perder ceros ni formato de fecha/hora."""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _coerce_sheet_number(value: Any, *, decimals: Optional[int] = None) -> Any:
+    """Convierte a número real (`int`/`float`) para escritura `RAW`, o `""` si está vacío/inválido."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, str) and not value.strip():
+        return ""
+    if isinstance(value, int) and decimals is None:
+        return value
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(num):
+        return ""
+    if decimals is not None:
+        num = round(num, decimals)
+    if num == 0.0:
+        return 0
+    if abs(num - round(num)) < 1e-9:
+        return int(round(num))
+    return num
+
+
+def _normalize_movement_row(row: List[Any]) -> List[Any]:
+    """Normaliza una fila de `Movimientos_Caja` (`A:K`) para escritura `RAW`."""
+    normalized: List[Any] = []
+    for idx, val in enumerate(row):
+        if idx == 4:
+            normalized.append(_coerce_sheet_number(val, decimals=3))
+        elif idx == 5:
+            normalized.append(_coerce_sheet_number(val, decimals=2))
+        else:
+            normalized.append(_coerce_sheet_str(val))
+    return normalized
+
+
+def _normalize_processed_video_row(row: List[Any]) -> List[Any]:
+    """Normaliza una fila de `Videos_Procesados` (`A:J`) para escritura `RAW`."""
+    normalized: List[Any] = []
+    for idx, val in enumerate(row):
+        if idx in (3, 4):
+            normalized.append(_coerce_sheet_number(val, decimals=2))
+        elif idx == 6:
+            normalized.append(_coerce_sheet_number(val, decimals=0))
+        else:
+            normalized.append(_coerce_sheet_str(val))
+    return normalized
 
 
 def parse_catalog_rows(raw_rows: List[List[Any]]) -> List[Dict[str, str]]:
@@ -263,17 +319,38 @@ class SheetsStore:
             return data
         return []
 
-    def batch_ops(self, ops: List[Dict[str, Any]]) -> None:
+    def batch_ops(
+        self,
+        ops: List[Dict[str, Any]],
+        value_input_option: str = "USER_ENTERED",
+    ) -> None:
         if not ops:
             return
+        default_opt = resolve_value_input_option(value_input_option)
         if self._api_client is not None:
-            self._api_client.batch_ops(self.spreadsheet_id, ops)
+            self._api_client.batch_ops(
+                self.spreadsheet_id,
+                ops,
+                value_input_option=default_opt,
+            )
             return
+        cli_ops: List[Dict[str, Any]] = []
+        for op in ops:
+            op_copy = dict(op)
+            explicit_opt = op_copy.pop("valueInputOption", None)
+            if explicit_opt is None:
+                explicit_opt = op_copy.get("value_input")
+            if explicit_opt is not None:
+                op_copy["value_input"] = resolve_value_input_option(explicit_opt, default=default_opt)
+            cli_ops.append(op_copy)
         with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:
-            json.dump(ops, tf, ensure_ascii=False, indent=2)
+            json.dump(cli_ops, tf, ensure_ascii=False, indent=2)
             tmp_path = Path(tf.name)
         try:
-            self._run_gsheets(["mutate", "batch", self.spreadsheet_id, "-f", str(tmp_path)])
+            args = ["mutate", "batch", self.spreadsheet_id, "-f", str(tmp_path)]
+            if default_opt != "USER_ENTERED":
+                args.extend(["--value-input", default_opt])
+            self._run_gsheets(args)
         finally:
             try:
                 tmp_path.unlink(missing_ok=True)
@@ -292,7 +369,18 @@ class SheetsStore:
     def append_movements(self, rows: List[List[Any]]) -> None:
         if not rows:
             return
-        self.batch_ops([{"op": "append", "range": "Movimientos_Caja!A1", "data": rows}])
+        normalized_rows = [_normalize_movement_row(row) for row in rows]
+        self.batch_ops(
+            [
+                {
+                    "op": "append",
+                    "range": "Movimientos_Caja!A1",
+                    "data": normalized_rows,
+                    "value_input": "RAW",
+                }
+            ],
+            value_input_option="RAW",
+        )
 
     def upsert_catalog(
         self,
@@ -347,4 +435,15 @@ class SheetsStore:
         self.batch_ops([{"op": "write", "range": f"Resumen_Diario!A{r}:I{r}", "data": [row_data]}])
 
     def record_processed_video(self, row: List[Any]) -> None:
-        self.batch_ops([{"op": "append", "range": "Videos_Procesados!A1", "data": [row]}])
+        normalized_row = _normalize_processed_video_row(row)
+        self.batch_ops(
+            [
+                {
+                    "op": "append",
+                    "range": "Videos_Procesados!A1",
+                    "data": [normalized_row],
+                    "value_input": "RAW",
+                }
+            ],
+            value_input_option="RAW",
+        )

@@ -31,10 +31,14 @@ from fase2_analizador.gemini_client import (
     reset_free_circuit_breaker,
 )
 from fase2_analizador.orchestrator import LockAcquisitionError, ProcessLock, split_lanes
-from fase2_analizador.sheets_store import SheetsStore
+from fase2_analizador.google_backend import GoogleSheetsApiClient
+from fase2_analizador.sheets_store import SheetsStore, compute_top_products
 from fase2_analizador.prompt_builder import (
     AUDIO_STEP1_RESPONSE_SCHEMA,
     STEP1_AUDIO_DIRECT_BOOLEANS,
+    attach_event_uids,
+    build_audio_group_user_prompt,
+    build_static_system_prompt,
     build_visual_batch_response_schema,
     build_visual_batch_user_prompt,
     evaluate_step1_audio_direct,
@@ -632,6 +636,326 @@ class TestProcesadoPaso1Filtering(unittest.TestCase):
                     with ProcessLock(lock_path):
                         pass
             self.assertFalse(lock_path.exists())
+
+
+class TestPeruvianPricePromptsAndRawSheets(unittest.TestCase):
+    def test_system_prompt_peruvian_glossary_rules_and_official_priority_over_250(self) -> None:
+        auto_items = [
+            {
+                "id_producto": f"PROD-{i:04d}",
+                "nombre_estandar": f"Producto Auto {i:04d}",
+                "categoria": "General",
+                "presentacion": "Unidad",
+                "precio_referencia": "1.00",
+                "estado": "AUTO_DETECTADO",
+            }
+            for i in range(1, 261)
+        ]
+        official_items = [
+            {
+                "id_producto": "PROD-0901",
+                "nombre_estandar": "Cerveza Pilsen Lata 355ml",
+                "categoria": "Licores",
+                "presentacion": "Lata 355ml",
+                "precio_referencia": "4.50",
+                "estado": "OFICIAL",
+            },
+            {
+                "id_producto": "PROD-0902",
+                "nombre_estandar": "Gaseosa Inca Kola 500ml",
+                "categoria": "Bebidas",
+                "presentacion": "Botella 500ml",
+                "precio_referencia": "3.50",
+                "estado": "OFICIAL",
+            },
+        ]
+
+        prompt_a = build_static_system_prompt(auto_items + official_items, "S/")
+        prompt_b = build_static_system_prompt(list(reversed(official_items + auto_items)), "S/")
+        self.assertEqual(prompt_a, prompt_b)
+
+        catalog_lines = [line for line in prompt_a.splitlines() if line.startswith("- PROD-") or line.startswith("- Cerveza ") or line.startswith("- Gaseosa ") or line.startswith("- Producto Auto ")]
+        self.assertEqual(len(catalog_lines), 250)
+        self.assertIn("Cerveza Pilsen Lata 355ml", prompt_a)
+        self.assertIn("Gaseosa Inca Kola 500ml", prompt_a)
+        self.assertLess(prompt_a.index("Cerveza Pilsen Lata 355ml"), prompt_a.index("Producto Auto 0001"))
+
+        for expected in (
+            "luca",
+            "lucas",
+            "mango",
+            "china",
+            "0.50",
+            "1.50",
+            "3.50",
+            "dos veinte",
+            "2.20",
+            "granel/peso",
+            "cóbrate de 5",
+            "toma 10",
+            "B - V",
+            "billete entregado ≠ precio",
+            "total conjunto",
+            "monto vacío",
+            "precio_referencia",
+            "precio_ref",
+            "descuento",
+        ):
+            self.assertIn(expected, prompt_a)
+
+    def test_step1_audio_prompt_strict_presentation_bill_and_bundle_rules(self) -> None:
+        seg = SimpleNamespace(
+            segment_id="S1",
+            archivo="caja_2026-12-23_21-00-00_a_21-30-00.mp4",
+            hora_inicio_bloque="21:00:00",
+            orig_start_sec=0.0,
+            orig_end_sec=1800.0,
+            concat_start_sec=0.0,
+            concat_end_sec=1800.0,
+        )
+        prompt = build_audio_group_user_prompt([seg], 1800.0)
+        for expected in (
+            "Cerveza Botella Vidrio",
+            "Sillao Botella",
+            "Detergente Bolsa",
+            "presentacion_clara: false",
+            "items_separados_claro: false",
+            "monto_claro: false",
+            "cóbrate de 5",
+            "toma 10",
+            "B - V",
+            "total conjunto",
+            "monto vacío",
+        ):
+            self.assertIn(expected, prompt)
+
+    def test_sheets_store_google_api_raw_for_data_and_user_entered_for_summary(self) -> None:
+        analyzer = _import_analyzer_helpers()
+        events = attach_event_uids(
+            "caja_2026-12-23_21-00-00_a_21-30-00.mp4",
+            "2026-12-23",
+            "21:00:00",
+            [
+                {
+                    "_archivo": "caja_2026-12-23_21-00-00_a_21-30-00.mp4",
+                    "_clip_offset_sec": 0.0,
+                    "_abs_start_sec": 401.0,
+                    "segundo_en_clip": 401,
+                    "segundo_fin_clip": 412,
+                    "hora_reloj_camara": "21:06:41",
+                    "tipo_movimiento": "VENTA",
+                    "producto": "Cerveza Pilsen Lata 355ml",
+                    "cantidad": 2,
+                    "monto_detectado": 9.0,
+                    "metodo_pago": "EFECTIVO",
+                    "confianza": "ALTA",
+                    "notas": "ok",
+                },
+                {
+                    "_archivo": "caja_2026-12-23_21-00-00_a_21-30-00.mp4",
+                    "_clip_offset_sec": 0.0,
+                    "_abs_start_sec": 500.0,
+                    "segundo_en_clip": 500,
+                    "segundo_fin_clip": 510,
+                    "hora_reloj_camara": "21:08:20",
+                    "tipo_movimiento": "REVISAR",
+                    "producto": "Verdura Platano Bolsa",
+                    "cantidad": 1,
+                    "monto_detectado": None,
+                    "metodo_pago": "NO_VISIBLE",
+                    "confianza": "BAJA",
+                    "notas": "sin monto",
+                },
+            ],
+        )
+        rows = analyzer._build_movement_rows("caja_2026-12-23_21-00-00_a_21-30-00.mp4", "2026-12-23", "21:00:00", events)
+        rows.append(
+            [
+                "2026-12-23",
+                "21:15:09",
+                "VENTA",
+                "Gaseosa Inca Kola 500ml",
+                "2",
+                "3.50",
+                "DIGITAL",
+                "ALTA",
+                "caja_2026-12-23_21-00-00_a_21-30-00.mp4",
+                "15:09-15:18",
+                "cadenas numericas",
+            ]
+        )
+
+        values_api = MagicMock()
+        service = MagicMock()
+        service.spreadsheets.return_value.values.return_value = values_api
+        values_api.get.return_value.execute.return_value = {"values": []}
+
+        store = SheetsStore("dummy-sheet", backend="google_api")
+        store._api_client = GoogleSheetsApiClient()
+        with patch.object(store._api_client, "_get_service", return_value=service):
+            store.append_movements(rows)
+            store.record_processed_video(
+                [
+                    "caja_2026-12-23_21-00-00_a_21-30-00.mp4",
+                    "2026-12-23",
+                    "21:00:00",
+                    "30.00",
+                    29.5,
+                    "OK",
+                    "3",
+                    "gemini-3.6-flash (high/carril1-90m)",
+                    "2026-12-23 21:40:11",
+                    "PROCESADO",
+                ]
+            )
+            store.update_daily_summary("2026-12-23")
+
+        self.assertEqual(values_api.append.call_count, 2)
+        mov_call = values_api.append.call_args_list[0].kwargs
+        self.assertEqual(mov_call["range"], "Movimientos_Caja!A1")
+        self.assertEqual(mov_call["valueInputOption"], "RAW")
+        self.assertEqual(mov_call["insertDataOption"], "INSERT_ROWS")
+        sent_movs = mov_call["body"]["values"]
+        self.assertEqual(len(sent_movs), 3)
+        for sent in sent_movs:
+            self.assertEqual(len(sent), 11)
+            self.assertIsInstance(sent[0], str)
+            self.assertIsInstance(sent[1], str)
+            self.assertFalse(any("ev_" in str(cell) for cell in sent))
+        self.assertEqual((sent_movs[0][0], sent_movs[0][1]), ("2026-12-23", "21:06:41"))
+        self.assertIsInstance(sent_movs[0][4], (int, float))
+        self.assertNotIsInstance(sent_movs[0][4], bool)
+        self.assertEqual(sent_movs[0][4], 2)
+        self.assertIsInstance(sent_movs[0][5], (int, float))
+        self.assertEqual(sent_movs[0][5], 9)
+        self.assertEqual(sent_movs[1][5], "")
+        self.assertIsInstance(sent_movs[2][4], (int, float))
+        self.assertEqual(sent_movs[2][4], 2)
+        self.assertIsInstance(sent_movs[2][5], (int, float))
+        self.assertAlmostEqual(sent_movs[2][5], 3.5)
+
+        vid_call = values_api.append.call_args_list[1].kwargs
+        self.assertEqual(vid_call["range"], "Videos_Procesados!A1")
+        self.assertEqual(vid_call["valueInputOption"], "RAW")
+        sent_vid = vid_call["body"]["values"][0]
+        self.assertEqual((sent_vid[1], sent_vid[2], sent_vid[8]), ("2026-12-23", "21:00:00", "2026-12-23 21:40:11"))
+        self.assertEqual((sent_vid[3], sent_vid[4], sent_vid[6]), (30, 29.5, 3))
+        self.assertIsInstance(sent_vid[3], (int, float))
+        self.assertIsInstance(sent_vid[4], (int, float))
+        self.assertIsInstance(sent_vid[6], int)
+
+        sum_call = values_api.update.call_args.kwargs
+        self.assertEqual(sum_call["range"], "Resumen_Diario!A2:I2")
+        self.assertEqual(sum_call["valueInputOption"], "USER_ENTERED")
+        sum_row = sum_call["body"]["values"][0]
+        self.assertTrue(sum_row[1].startswith("=COUNTIFS("))
+        self.assertTrue(sum_row[2].startswith("=SUMIFS("))
+
+    def test_sheets_store_cli_raw_payload_and_reads_dedup(self) -> None:
+        store = SheetsStore("dummy-sheet", backend="cli")
+        captured: list[tuple[list[str], list[dict]]] = []
+
+        def fake_run(args: list[str]) -> str:
+            idx = args.index("-f")
+            payload = json.loads(Path(args[idx + 1]).read_text(encoding="utf-8"))
+            captured.append((list(args), payload))
+            return ""
+
+        with patch.object(store, "_run_gsheets", side_effect=fake_run):
+            store.append_movements(
+                [
+                    [
+                        "2026-12-23",
+                        "21:06:41",
+                        "VENTA",
+                        "Cerveza Pilsen Lata 355ml",
+                        "1.5",
+                        "7.50",
+                        "EFECTIVO",
+                        "ALTA",
+                        "v1.mp4",
+                        "06:41-06:50",
+                        "ok",
+                    ],
+                    [
+                        "2026-12-23",
+                        "21:07:10",
+                        "REVISAR",
+                        "Sin precio",
+                        1,
+                        None,
+                        "NO_VISIBLE",
+                        "BAJA",
+                        "v1.mp4",
+                        "07:10-07:20",
+                        "",
+                    ],
+                ]
+            )
+            store.record_processed_video(
+                [
+                    "v1.mp4",
+                    "2026-12-23",
+                    "21:00:00",
+                    30.0,
+                    29.0,
+                    "OK",
+                    2,
+                    "gemini-3.6-flash",
+                    "2026-12-23 21:35:00",
+                    "PROCESADO",
+                ]
+            )
+
+        self.assertEqual(len(captured), 2)
+        mov_args, mov_payload = captured[0]
+        self.assertIn("--value-input", mov_args)
+        self.assertEqual(mov_args[mov_args.index("--value-input") + 1], "RAW")
+        self.assertEqual(mov_payload[0]["value_input"], "RAW")
+        self.assertNotIn("valueInputOption", mov_payload[0])
+        self.assertEqual(mov_payload[0]["data"][0][0], "2026-12-23")
+        self.assertEqual(mov_payload[0]["data"][0][1], "21:06:41")
+        self.assertEqual(mov_payload[0]["data"][0][4], 1.5)
+        self.assertEqual(mov_payload[0]["data"][0][5], 7.5)
+        self.assertEqual(mov_payload[0]["data"][1][5], "")
+
+        vid_args, vid_payload = captured[1]
+        self.assertIn("--value-input", vid_args)
+        self.assertEqual(vid_args[vid_args.index("--value-input") + 1], "RAW")
+        self.assertEqual(vid_payload[0]["value_input"], "RAW")
+        self.assertNotIn("valueInputOption", vid_payload[0])
+
+        # update_daily_summary sigue sin --value-input RAW (conserva USER_ENTERED por defecto)
+        captured.clear()
+
+        def fake_read(range_a1: str):
+            if range_a1 == "Movimientos_Caja!A2:H":
+                return [
+                    ["2026-12-23", "21:06:41", "VENTA", "Cerveza Pilsen Lata 355ml", 1, 4.5, "EFECTIVO", "ALTA"],
+                    ["2026-12-23", "21:08:00", "VENTA", "Cerveza Pilsen Lata 355ml", 2, 9.0, "DIGITAL", "ALTA"],
+                ]
+            if range_a1 == "Resumen_Diario!A2:A":
+                return []
+            if range_a1 == "Videos_Procesados!A2:A":
+                return [["v1.mp4"], ["v2.mp4"]]
+            return []
+
+        with patch.object(store, "read_range", side_effect=fake_read), patch.object(
+            store, "_run_gsheets", side_effect=fake_run
+        ):
+            self.assertEqual(store.load_processed_videos(), {"v1.mp4", "v2.mp4"})
+            self.assertEqual(
+                compute_top_products(fake_read("Movimientos_Caja!A2:H"), "2026-12-23"),
+                "Cerveza Pilsen Lata 355ml (2)",
+            )
+            store.update_daily_summary("2026-12-23")
+
+        self.assertEqual(len(captured), 1)
+        sum_args, sum_payload = captured[0]
+        self.assertNotIn("--value-input", sum_args)
+        self.assertNotIn("value_input", sum_payload[0])
+        self.assertNotIn("valueInputOption", sum_payload[0])
+        self.assertTrue(sum_payload[0]["data"][0][1].startswith("=COUNTIFS("))
 
 
 if __name__ == "__main__":

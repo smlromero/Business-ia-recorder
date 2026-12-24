@@ -529,7 +529,7 @@ REGLAS DE NOMBRES PARA PRODUCTOS NUEVOS:
 - Si no es posible identificar el producto con certeza, descríbelo de forma corta y honesta y coloca `confianza: "BAJA"`.
 
 TIPOS DE MOVIMIENTO Y MÉTODOS DE PAGO:
-1. `VENTA`: Cliente recibe mercadería en mostrador/entrada y paga o acuerda pago. Si se lleva varios ítems en una sola compra, sepáralos si se distinguen claramente o agrúpalos sin duplicar el monto total (nunca pongas el monto total repetido en dos filas).
+1. `VENTA`: Cliente recibe mercadería en mostrador/entrada y paga o acuerda pago. Si se lleva varios ítems en una sola compra, emite una fila por cada producto con su monto individual real (nunca cargues el total conjunto a un solo producto, nunca dejes un ítem con monto vacío y nunca dupliques el total en dos filas).
 2. `INGRESO_MERCADERIA`: Proveedor o vendedor descarga cajas, sacos o mercadería hacia estantes/almacén (sin venta a cliente).
 3. `EGRESO_CAJA`: Salida explícita de efectivo de la caja (pago a proveedor, compras internas, retiro).
 4. `REVISAR`: Operación ambigua donde parece haber compra/cobro pero no queda confirmada.
@@ -541,7 +541,23 @@ TIPOS DE MOVIMIENTO Y MÉTODOS DE PAGO:
    - Mascotas (ej. gatos), limpieza de mostrador (trapo amarillo), acomodo rutinario sin cliente, charlas entre familiares o conversaciones telefónicas que NO concluyen en entrega/cobro real en caja.
 7. NUNCA INVENTES DATOS:
    - Si falta monto real, pon `monto_detectado: null`.
-   - Devuelve únicamente JSON válido ajustado al esquema pedido."""
+   - Devuelve únicamente JSON válido ajustado al esquema pedido.
+
+GLOSARIO PERUANO DE MONEDA Y REGLAS ESTRICTAS DE PRECIO:
+- **Moneda y jerga peruana ({currency_symbol} Soles):**
+  - `sol`, `soles`, `luca`, `lucas`, `mango`, `mangos` = `{currency_symbol} 1.00` (ej.: `"tres lucas"` = `3.00`, `"luca y media"` = `1.50`).
+  - `china` = `{currency_symbol} 0.50` (ej.: `"china"` = `0.50`, `"un sol china"` = `1.50`, `"tres china"` / `"tres lucas china"` = `3.50`, `"cinco china"` = `5.50`).
+  - Entero + decena hablada = céntimos (ej.: `"dos veinte"` = `2.20`, `"tres cincuenta"` = `3.50`, `"uno ochenta"` = `1.80`).
+  - Compras por monto en productos a granel/peso (ej.: `"dame 2 soles de plátano"`, `"tres china de zanahoria"`): `monto_detectado` es exactamente el monto pedido en soles (`2.00`, `3.50`).
+- **Regla estricta "billete entregado ≠ precio":**
+  - Prohibido registrar el billete entregado (`"cóbrate de 5"`, `"toma 10"`, `"¿tienes sencillo de 20?"`) como `monto_detectado`.
+  - Si se escucha/ve billete entregado `B` y vuelto `V`, calcular `monto_detectado = B - V`.
+  - Si solo se oye/ve el billete pero no se confirma con certeza el precio ni el vuelto, devolver `monto_detectado: null` (y en Paso 1 marcar obligatoriamente `monto_claro: false`).
+- **Regla para compras de varios productos / total conjunto:**
+  - Nunca cargues el total de varios ítems a un solo producto, nunca dupliques el total en dos filas ni dejes un ítem con monto vacío.
+  - Si en Paso 1 solo se escucha un total conjunto sin el precio individual de cada artículo, marca obligatoriamente `items_separados_claro: false` y `monto_claro: false` para que Carril 2 los separe usando video + catálogo.
+- **Uso de `precio_referencia` (`precio_ref`) del catálogo:**
+  - Usa `precio_referencia` (`precio_ref`) del catálogo para desambiguar audio borroso o desglosar totales conjuntos entre productos conocidos, respetando siempre el monto real si hubo descuento o venta a granel."""
 
 
 def build_audio_group_user_prompt(
@@ -574,10 +590,10 @@ INSTRUCCIONES ESPECÍFICAS DEL PASO 1:
 1. Para cada evento o pista de mostrador indica `segmento_id` (ej. `"S1"`) y el rango COMPLETO de la atención dentro de ESTE audio en `segundo_inicio_completo` y `segundo_fin_completo`.
 2. Evalúa con rigor los 7 booleanos obligatorios de cada venta:
    - `producto_claro`: true SOLO si se escuchó literalmente el producto exacto (no "dame este", "uno de esos", ni solo ruido de bolsa).
-   - `presentacion_clara`: true SOLO si se escuchó literalmente el tamaño, peso, sabor o envase (`ml`, `L`, `g`, `kg`, lata/botella/sobre/etc.) cuando el producto tiene variantes. **REGLA EXPLÍCITA:** si no se escuchó literalmente tamaño/envase/sabor de un producto con variantes, marca `presentacion_clara: false`.
+   - `presentacion_clara`: true SOLO si se escuchó literalmente la marca y el tamaño, peso, sabor o envase exacto (`ml`, `L`, `g`, `kg`, lata/botella/sobre/etc.) cuando el producto tiene variantes. **REGLA EXPLÍCITA:** nombres genéricos sin marca ni presentación/tamaño real (ej.: `"Cerveza Botella Vidrio"`, `"Sillao Botella"`, `"Detergente Bolsa"`) deben marcar `presentacion_clara: false` para bajar a Carril 2 y NO pasar como `[AUDIO_DIRECTO]`.
    - `cantidad_clara`: true SOLO si la cantidad exacta está explícita y sin ambigüedad (`cantidad > 0`).
-   - `items_separados_claro`: true SOLO si no hay mezcla de varios ítems ni monto total agrupado dudoso.
-   - `monto_claro`: true SOLO si se escuchó el monto final exacto cobrado (`monto_detectado > 0`).
+   - `items_separados_claro`: true SOLO si cada producto tiene su precio individual confirmado sin mezcla de varios ítems ni total conjunto sin desglosar. **REGLA EXPLÍCITA:** si solo se escucha un total conjunto de varios productos sin el precio individual de cada artículo, marca obligatoriamente `items_separados_claro: false` y `monto_claro: false` para que Carril 2 los separe usando video + catálogo (nunca cargues el total a un solo producto ni dejes un ítem con monto vacío).
+   - `monto_claro`: true SOLO si se escuchó el monto final exacto cobrado (`monto_detectado > 0`, aplicando glosario peruano o `B - V`). **REGLA ESTRICTA BILLETE ≠ PRECIO:** prohibido usar el billete entregado (`"cóbrate de 5"`, `"toma 10"`, `"¿tienes sencillo de 20?"`) como `monto_detectado`; si se oye el billete pero no se confirma con certeza el precio ni el vuelto, marca obligatoriamente `monto_claro: false` (y `monto_detectado: null`) para enviarlo a Carril 2.
    - `medio_pago_claro`: true SOLO si se confirmó por voz `EFECTIVO` o `DIGITAL` (si es `NO_VISIBLE`, debe ser `false`).
    - `venta_concluida`: true SOLO si la entrega y el cobro concluyeron sin duda.
 3. **VENTAS SILENCIOSAS (PISTAS NO VERBALES DE MOSTRADOR):**
@@ -638,6 +654,7 @@ def build_visual_confirm_user_prompt(
 
 Reglas finales:
 - Conserva el monto o detalle escuchado con claridad en la hipótesis del Paso 1 si la escena visual no lo contradice; solo cámbialo si la imagen muestra un monto distinto o confirma que NO hubo venta real.
+- Aplica la regla estricta billete ≠ precio (`B - V` si ves/escuchas billete entregado `B` y vuelto `V`; nunca registres el billete entregado como precio) y usa video + `precio_referencia` (`precio_ref`) del catálogo para desglosar totales conjuntos sin cargar el total a un solo producto ni dejar ítems con monto vacío (respetando siempre el monto real ante descuento o venta a granel).
 - Transcribe `hora_reloj_camara` (`HH:MM:SS`) tal como aparece en la esquina superior izquierda en el instante de la entrega o cobro (o `""` si no se lee).
 - Observa balanza, bolsas (ej. camote/cebolla/chifles/pan), botellas, pantalla de celular (Yape/Plin) o billetes/monedas.
 - Devuelve JSON con la clave `"eventos"` siguiendo exactamente el esquema."""
@@ -716,7 +733,8 @@ INSTRUCCIONES ESTRICTAS DEL LOTE VISUAL:
 3. Indica `segundo_en_clip` y `segundo_fin_clip` como segundos **relativos dentro de ESE `CLIP Vk` (`0` hasta su `duracion_maxima`)**. Nunca superes la duración real del clip.
 4. Transcribe `hora_reloj_camara` (`HH:MM:SS`) tal como aparece en la esquina superior izquierda en el instante de la entrega o cobro (o `""` si está ilegible).
 5. Conserva el monto o detalle escuchado con claridad en la hipótesis del Paso 1 salvo contradicción visual evidente; si confirmas que en un clip NO hubo transacción real, NO emitas evento para ese `clip_id`.
-6. Observa balanza, bolsas, botellas, pantalla de celular (Yape/Plin) o billetes/monedas y devuelve únicamente JSON válido con `"eventos"`."""
+6. Aplica la regla estricta billete ≠ precio (`B - V` si ves/escuchas billete entregado `B` y vuelto `V`; nunca registres el billete entregado como precio) y usa video + `precio_referencia` (`precio_ref`) del catálogo para desglosar totales conjuntos sin cargar el total a un solo producto ni dejar ítems con monto vacío (respetando siempre el monto real ante descuento o venta a granel).
+7. Observa balanza, bolsas, botellas, pantalla de celular (Yape/Plin) o billetes/monedas y devuelve únicamente JSON válido con `"eventos"`."""
 
 
 def build_analysis_prompt(
@@ -761,7 +779,7 @@ REGLAS PARA PRODUCTOS NUEVOS:
 - Si no es posible identificarlo ni visualmente ni por audio, usa una descripción honesta corta y marca `confianza: "BAJA"`.
 
 DETECCIÓN DE MOVIMIENTOS Y MÉTODOS DE PAGO:
-1. `VENTA`: Cliente recibe productos en mostrador/entrada y paga o acuerda pago. Si en una misma atención se lleva varios productos distintos, puedes crear un ítem por cada producto claro o agrupar cuando no se distinga el detalle, pero nunca duplicar el monto total en varios ítems (pon el monto proporcional o `null` con nota clara).
+1. `VENTA`: Cliente recibe productos en mostrador/entrada y paga o acuerda pago. Si en una misma atención se lleva varios productos distintos, emite una fila por cada producto con su monto individual real (nunca cargues el total conjunto a un solo producto, nunca dejes un ítem con monto vacío y nunca dupliques el total en varios ítems). Aplica la regla estricta billete ≠ precio (`B - V` si ves/escuchas billete entregado `B` y vuelto `V`; nunca registres el billete entregado como precio) y usa `precio_referencia` (`precio_ref`) del catálogo para desambiguar audio borroso o desglosar totales entre productos conocidos, respetando siempre el monto real ante descuento o venta a granel.
 2. `INGRESO_MERCADERIA`: Proveedor o vendedor descarga cajas, sacos o mercadería nueva hacia la tienda/estantes (sin compra de cliente).
 3. `EGRESO_CAJA`: Salida de dinero en efectivo de la caja (pago a proveedor, retiro, vuelto fuera de venta).
 4. `REVISAR`: Operación ambigua donde parece haber transacción pero queda tapada o dudosa.
