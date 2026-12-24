@@ -35,6 +35,7 @@ from fase2_analizador.prompt_builder import (
     AUDIO_STEP1_RESPONSE_SCHEMA,
     STEP1_AUDIO_DIRECT_BOOLEANS,
     build_visual_batch_response_schema,
+    build_visual_batch_user_prompt,
     evaluate_step1_audio_direct,
     load_official_product_keys,
     validate_visual_batch_event,
@@ -354,6 +355,52 @@ class TestVisualQueueAndAntiMixValidation(unittest.TestCase):
         )
         self.assertFalse(bad_ok)
         self.assertIn("timestamp_supera_duracion_clip", bad_reason)
+
+        none_segs = [
+            SimpleNamespace(
+                clip_id="V1",
+                source_segment_id="S1",
+                archivo="a.mp4",
+                hora_inicio_bloque="10:00:00",
+                batch_start_sec=0.0,
+                batch_end_sec=40.0,
+                orig_start_sec=20.0,
+                orig_end_sec=60.0,
+                real_orig_start_sec=None,
+                real_orig_end_sec=None,
+                audio_hypothesis=None,
+            ),
+            SimpleNamespace(
+                clip_id="V2",
+                source_segment_id="S2",
+                archivo="b.mp4",
+                hora_inicio_bloque="10:00:00",
+                batch_start_sec=43.0,
+                batch_end_sec=73.0,
+                orig_start_sec=120.0,
+                orig_end_sec=150.0,
+                real_orig_start_sec=0.0,
+                real_orig_end_sec=30.0,
+                audio_hypothesis=None,
+            ),
+        ]
+        prompt = build_visual_batch_user_prompt(none_segs, 73.0)
+        self.assertIn("duracion_maxima=0..40s", prompt)
+        self.assertIn("hora_real 10:00:00-10:00:30", prompt)
+
+        ok_none, _, s_none, e_none, _ = validate_visual_batch_event(
+            {"clip_id": "V1", "segundo_en_clip": 5, "segundo_fin_clip": 10},
+            none_segs,
+        )
+        self.assertTrue(ok_none)
+        self.assertEqual((s_none, e_none), (25.0, 30.0))
+
+        ok_zero, _, s_zero, e_zero, _ = validate_visual_batch_event(
+            {"clip_id": "V2", "segundo_en_clip": 5, "segundo_fin_clip": 10},
+            none_segs,
+        )
+        self.assertTrue(ok_zero)
+        self.assertEqual((s_zero, e_zero), (5.0, 10.0))
 
 
 def _import_analyzer_helpers():
