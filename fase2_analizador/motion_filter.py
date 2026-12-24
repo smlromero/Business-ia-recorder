@@ -61,6 +61,14 @@ class AudioSegmentMap:
 
 
 @dataclass
+class ActiveWindow:
+    start_sec: float
+    end_sec: float
+    peak_rms: float
+    hits: int
+
+
+@dataclass
 class VisualBatchSegmentMap:
     clip_id: str
     clip_index: int
@@ -73,7 +81,212 @@ class VisualBatchSegmentMap:
     orig_end_sec: float
     batch_start_sec: float = 0.0
     batch_end_sec: float = 0.0
-    audio_hypothesis: Optional[Dict[str, Any]] = None
+    audio_hypothesis: Optional[Any] = None
+    real_orig_start_sec: Optional[float] = None
+    real_orig_end_sec: Optional[float] = None
+
+
+def crop_to_roi(img: Image.Image, roi_box: Optional[List[float]]) -> Image.Image:
+    """Recorta una imagen a coordenadas normalizadas [x1, y1, x2, y2] si se configuró ROI."""
+    if not roi_box or len(roi_box) != 4:
+        return img
+    w, h = img.size
+    x1 = max(0, min(w - 4, int(round(float(roi_box[0]) * w))))
+    y1 = max(0, min(h - 4, int(round(float(roi_box[1]) * h))))
+    x2 = max(x1 + 4, min(w, int(round(float(roi_box[2]) * w))))
+    y2 = max(y1 + 4, min(h, int(round(float(roi_box[3]) * h))))
+    return img.crop((x1, y1, x2, y2))
+
+
+def detect_active_windows(
+    video_path: str | Path,
+    roi_box: Optional[List[float]] = None,
+    sample_step_sec: int = 2,
+    motion_threshold_rms: float = 12.0,
+    min_hits: int = 4,
+    spike_rms: float = 35.0,
+    pad_before_sec: float = 10.0,
+    pad_after_sec: float = 15.0,
+    merge_gap_sec: float = 8.0,
+) -> Tuple[List[ActiveWindow], float]:
+    """Escanea keyframes periódicamente (opt-in) para detectar ráfagas de movimiento en mostrador."""
+    from PIL import ImageChops, ImageStat
+
+    duration_sec = get_video_duration_sec(video_path)
+    if duration_sec <= 0.0:
+        return [], 0.0
+
+    samples: List[Tuple[float, float]] = []
+    step = max(1, int(sample_step_sec))
+    with av.open(str(video_path)) as container:
+        v_stream = next((s for s in container.streams if s.type == "video"), None)
+        if v_stream is None:
+            return [], duration_sec
+        v_stream.codec_context.thread_type = "AUTO"
+        prev_small: Optional[Image.Image] = None
+        prev_t: Optional[float] = None
+        target_sec = 0
+        end_limit = max(1, int(math.floor(duration_sec)))
+        while target_sec < end_limit:
+            container.seek(int(target_sec * 1_000_000), any_frame=False, backward=True)
+            for pkt in container.demux(v_stream):
+                if pkt.dts is None:
+                    continue
+                decoded_any = False
+                for frame in _safe_decode_packet(pkt):
+                    t = float(frame.pts * v_stream.time_base) if frame.pts is not None else float(target_sec)
+                    if prev_t is not None and t <= prev_t + 0.25:
+                        continue
+                    gray = frame.reformat(width=160, height=90, format="gray")
+                    small = crop_to_roi(Image.frombytes("L", (160, 90), bytes(gray.planes[0])), roi_box)
+                    if prev_small is not None:
+                        diff = ImageChops.difference(small, prev_small)
+                        rms = float(ImageStat.Stat(diff).rms[0])
+                        samples.append((t, rms))
+                    prev_small = small
+                    prev_t = t
+                    decoded_any = True
+                    break
+                if decoded_any:
+                    break
+            target_sec += step
+
+    if not samples:
+        return [], duration_sec
+
+    max_gap = max(step * 3.0, 10.0)
+    raw_clusters: List[ActiveWindow] = []
+    cur: Optional[ActiveWindow] = None
+    for t, rms in samples:
+        if rms < motion_threshold_rms:
+            continue
+        if cur is None:
+            cur = ActiveWindow(start_sec=t, end_sec=t, peak_rms=rms, hits=1)
+        elif (t - cur.end_sec) <= max_gap:
+            cur.end_sec = t
+            cur.peak_rms = max(cur.peak_rms, rms)
+            cur.hits += 1
+        else:
+            raw_clusters.append(cur)
+            cur = ActiveWindow(start_sec=t, end_sec=t, peak_rms=rms, hits=1)
+    if cur is not None:
+        raw_clusters.append(cur)
+
+    valid: List[ActiveWindow] = []
+    for w in raw_clusters:
+        if w.hits >= min_hits or w.peak_rms >= spike_rms:
+            valid.append(
+                ActiveWindow(
+                    start_sec=max(0.0, w.start_sec - pad_before_sec),
+                    end_sec=min(duration_sec, w.end_sec + pad_after_sec),
+                    peak_rms=round(w.peak_rms, 2),
+                    hits=w.hits,
+                )
+            )
+    if not valid:
+        return [], duration_sec
+
+    valid.sort(key=lambda w: w.start_sec)
+    merged: List[ActiveWindow] = [valid[0]]
+    for w in valid[1:]:
+        last = merged[-1]
+        if (w.start_sec - last.end_sec) <= merge_gap_sec:
+            last.end_sec = max(last.end_sec, w.end_sec)
+            last.peak_rms = max(last.peak_rms, w.peak_rms)
+            last.hits += w.hits
+        else:
+            merged.append(w)
+    return merged, duration_sec
+
+
+def detect_silent_motion_bursts(
+    video_path: str | Path,
+    covered_intervals: List[Tuple[float, float]],
+    roi_box: Optional[List[float]] = None,
+    min_duration_sec: float = 25.0,
+    min_hits: int = 8,
+    min_peak_rms: float = 28.0,
+    max_bursts_per_video: int = 3,
+) -> List[ActiveWindow]:
+    """Devuelve ráfagas silenciosas por movimiento/ROI que no estén cubiertas por eventos de audio."""
+    windows, _ = detect_active_windows(
+        video_path=video_path,
+        roi_box=roi_box,
+        min_hits=min_hits,
+        spike_rms=min_peak_rms,
+    )
+    candidates: List[ActiveWindow] = []
+    for w in windows:
+        if (w.end_sec - w.start_sec) < min_duration_sec or w.peak_rms < min_peak_rms:
+            continue
+        overlaps_audio = any(
+            w.start_sec <= (c_end + 10.0) and w.end_sec >= (c_ini - 10.0)
+            for c_ini, c_end in covered_intervals
+        )
+        if not overlaps_audio:
+            candidates.append(w)
+    candidates.sort(key=lambda w: w.hits * w.peak_rms, reverse=True)
+    kept = candidates[: max(0, int(max_bursts_per_video))]
+    kept.sort(key=lambda w: w.start_sec)
+    return kept
+
+
+def merge_overlapping_visual_windows(
+    windows: List[Dict[str, Any]],
+    merge_gap_sec: float = 0.0,
+    max_merged_sec: float = 150.0,
+) -> List[Dict[str, Any]]:
+    """Fusiona ventanas solapadas únicamente dentro del mismo `archivo_origen`."""
+    if not windows:
+        return []
+    ordered = sorted(
+        windows,
+        key=lambda w: (
+            str(w.get("op_date") or ""),
+            str((w.get("bloque_metadata") or {}).get("hora_inicio_bloque") or ""),
+            str(w.get("archivo_origen") or ""),
+            float(w.get("inicio_s", 0.0) or 0.0),
+        ),
+    )
+    merged: List[Dict[str, Any]] = []
+    for item in ordered:
+        arch = str(item.get("archivo_origen") or "")
+        ini = float(item.get("inicio_s", 0.0) or 0.0)
+        fin = max(ini, float(item.get("fin_s", ini) or ini))
+        uids = list(item.get("source_clip_uids") or ([item["clip_uid"]] if item.get("clip_uid") else []))
+        motivos = list(item.get("motivos_pendientes") or [])
+        hyp_raw = item.get("hipotesis_json")
+        hyps = list(hyp_raw) if isinstance(hyp_raw, list) else ([hyp_raw] if isinstance(hyp_raw, dict) else [])
+
+        if (
+            merged
+            and str(merged[-1].get("archivo_origen") or "") == arch
+            and ini <= (float(merged[-1]["fin_s"]) + float(merge_gap_sec))
+            and (max(float(merged[-1]["fin_s"]), fin) - float(merged[-1]["inicio_s"])) <= float(max_merged_sec)
+        ):
+            cur = merged[-1]
+            cur["fin_s"] = round(max(float(cur["fin_s"]), fin), 2)
+            cur["duracion_s"] = round(cur["fin_s"] - float(cur["inicio_s"]), 2)
+            cur_uids = cur.setdefault("source_clip_uids", [])
+            for u in uids:
+                if u and u not in cur_uids:
+                    cur_uids.append(u)
+            cur_motivos = cur.setdefault("motivos_pendientes", [])
+            for m in motivos:
+                if m and m not in cur_motivos:
+                    cur_motivos.append(m)
+            cur_hyps = cur.setdefault("hipotesis_list", [])
+            cur_hyps.extend(hyps)
+        else:
+            entry = dict(item)
+            entry["inicio_s"] = round(ini, 2)
+            entry["fin_s"] = round(fin, 2)
+            entry["duracion_s"] = round(fin - ini, 2)
+            entry["source_clip_uids"] = uids
+            entry["motivos_pendientes"] = motivos
+            entry["hipotesis_list"] = hyps
+            merged.append(entry)
+    return merged
 
 
 def get_video_duration_sec(video_path: str | Path) -> float:
@@ -574,10 +787,16 @@ def _load_banner_font(size: int) -> Any:
         return ImageFont.load_default()
 
 
+def format_clip_separator_text(clip_id: str, prev_clip_id: str) -> str:
+    """Genera el texto anti-mezcla exacto para la tarjeta separadora entre dos clips."""
+    return f"CLIP {clip_id} | VENTANA NUEVA | NO UNIR CON {prev_clip_id}"
+
+
 def _render_clip_separator_image(
     width: int,
     height: int,
     clip_id: str,
+    prev_clip_id: Optional[str] = None,
     subtitle: str = "",
 ) -> Image.Image:
     w = max(64, int(width))
@@ -593,25 +812,65 @@ def _render_clip_separator_image(
         width=border_w,
     )
 
-    title = f"CLIP {clip_id}"
-    title_font = _load_banner_font(max(24, min(w // 8, h // 4)))
+    if prev_clip_id:
+        title = format_clip_separator_text(clip_id, prev_clip_id)
+        title_font = _load_banner_font(max(18, min(w // 20, h // 9)))
+    else:
+        title = f"CLIP {clip_id}"
+        title_font = _load_banner_font(max(24, min(w // 8, h // 4)))
     sub_font = _load_banner_font(max(14, min(w // 28, h // 14)))
 
     tb = draw.textbbox((0, 0), title, font=title_font)
     tw = tb[2] - tb[0]
     th = tb[3] - tb[1]
     ty = (h - th) // 2 - (h // 14 if subtitle.strip() else 0)
-    tx = (w - tw) // 2
+    tx = max(margin + 4, (w - tw) // 2)
     draw.text((tx, ty), title, fill=(250, 204, 21), font=title_font)
 
     if subtitle.strip():
         sb = draw.textbbox((0, 0), subtitle.strip(), font=sub_font)
         sw = sb[2] - sb[0]
         sy = ty + th + max(12, h // 20)
-        sx = (w - sw) // 2
+        sx = max(margin + 4, (w - sw) // 2)
         draw.text((sx, sy), subtitle.strip(), fill=(229, 231, 235), font=sub_font)
 
     return img
+
+
+def _build_corner_watermark_badge(
+    width: int,
+    height: int,
+    clip_id: str,
+) -> Tuple[Image.Image, int, int]:
+    """Construye una insignia discreta `[V1]` / `[V2]` para la esquina superior derecha."""
+    w = max(64, int(width))
+    h = max(64, int(height))
+    label = f"[{clip_id}]"
+    font = _load_banner_font(max(14, min(w // 32, h // 18)))
+    probe = Image.new("RGB", (10, 10), (0, 0, 0))
+    pdraw = ImageDraw.Draw(probe)
+    tb = pdraw.textbbox((0, 0), label, font=font)
+    tw = tb[2] - tb[0]
+    th = tb[3] - tb[1]
+    pad_x = max(6, w // 120)
+    pad_y = max(4, h // 120)
+    bw = tw + pad_x * 2
+    bh = th + pad_y * 2
+    badge = Image.new("RGB", (bw, bh), (17, 24, 39))
+    bdraw = ImageDraw.Draw(badge)
+    bdraw.rectangle([(0, 0), (bw - 1, bh - 1)], outline=(250, 204, 21), width=2)
+    bdraw.text((pad_x - tb[0], pad_y - tb[1]), label, fill=(250, 204, 21), font=font)
+    margin = max(6, min(w, h) // 48)
+    x = max(0, w - bw - margin)
+    y = margin
+    return badge, x, y
+
+
+def _stamp_frame_top_right(img: Image.Image, badge: Image.Image, x: int, y: int) -> Image.Image:
+    """Quema la insignia `[Vk]` en la esquina superior derecha sin tocar el reloj de la izquierda."""
+    out_img = img.convert("RGB")
+    out_img.paste(badge, (x, y))
+    return out_img
 
 
 def _encode_concat_visual_batch_once(
@@ -695,26 +954,37 @@ def _encode_concat_visual_batch_once(
             out_a.bit_rate = int(audio_bitrate)
             out_a.time_base = audio_tb
 
-        for seg in segments:
-            sep_frames = max(1, int(round(max(0.5, float(separator_sec)) * real_fps)))
-            m1, s1 = divmod(int(round(seg.orig_start_sec)), 60)
-            m2, s2 = divmod(int(round(seg.orig_end_sec)), 60)
+        for seg_idx, seg in enumerate(segments):
+            anchor_s = seg.real_orig_start_sec if seg.real_orig_start_sec is not None else seg.orig_start_sec
+            anchor_e = seg.real_orig_end_sec if seg.real_orig_end_sec is not None else seg.orig_end_sec
+            m1, s1 = divmod(int(round(anchor_s)), 60)
+            m2, s2 = divmod(int(round(anchor_e)), 60)
             subtitle = f"{seg.source_segment_id} | {m1:02d}:{s1:02d}-{m2:02d}:{s2:02d}"
-            sep_img = _render_clip_separator_image(out_w, out_h, seg.clip_id, subtitle=subtitle)
+            prev_cid = segments[seg_idx - 1].clip_id if seg_idx > 0 else None
+            sep_img = _render_clip_separator_image(
+                out_w,
+                out_h,
+                seg.clip_id,
+                prev_clip_id=prev_cid,
+                subtitle=subtitle,
+            )
+            badge_img, badge_x, badge_y = _build_corner_watermark_badge(out_w, out_h, seg.clip_id)
 
-            for _ in range(sep_frames):
-                vf = av.VideoFrame.from_image(sep_img).reformat(width=out_w, height=out_h, format="yuv420p")
-                vf.pts = out_v_pts
-                vf.time_base = tick_tb
-                vf.pict_type = av.video.frame.PictureType.NONE
-                for op in out_v.encode(vf):
-                    out.mux(op)
-                out_v_pts += 1
+            if seg_idx > 0:
+                sep_frames = max(1, int(round(max(0.5, float(separator_sec)) * real_fps)))
+                for _ in range(sep_frames):
+                    vf = av.VideoFrame.from_image(sep_img).reformat(width=out_w, height=out_h, format="yuv420p")
+                    vf.pts = out_v_pts
+                    vf.time_base = tick_tb
+                    vf.pict_type = av.video.frame.PictureType.NONE
+                    for op in out_v.encode(vf):
+                        out.mux(op)
+                    out_v_pts += 1
 
-            if out_a is not None:
-                target_sep_samples = int(round((out_v_pts / real_fps) * audio_rate))
-                if target_sep_samples > audio_samples_pts:
-                    emit_audio_silence(out_a, out, target_sep_samples - audio_samples_pts)
+                if out_a is not None:
+                    target_sep_samples = int(round((out_v_pts / real_fps) * audio_rate))
+                    if target_sep_samples > audio_samples_pts:
+                        emit_audio_silence(out_a, out, target_sep_samples - audio_samples_pts)
 
             seg.batch_start_sec = round(out_v_pts / real_fps, 3)
             seg_video_frames = 0
@@ -766,7 +1036,15 @@ def _encode_concat_visual_batch_once(
                                     video_done = True
                                     break
                                 if next_sample_t is None or t >= (next_sample_t - 1e-4):
-                                    rf = fr.reformat(width=out_w, height=out_h, format="yuv420p")
+                                    stamped = _stamp_frame_top_right(
+                                        fr.to_image().resize((out_w, out_h), Image.Resampling.BILINEAR),
+                                        badge_img,
+                                        badge_x,
+                                        badge_y,
+                                    )
+                                    rf = av.VideoFrame.from_image(stamped).reformat(
+                                        width=out_w, height=out_h, format="yuv420p"
+                                    )
                                     rf.pts = out_v_pts
                                     rf.time_base = tick_tb
                                     rf.pict_type = av.video.frame.PictureType.NONE
@@ -848,7 +1126,7 @@ def build_concat_visual_batch(
     max_size_mb: float = 9.5,
     target_width: int = 1280,
     target_fps: float = 1.0,
-    separator_sec: float = 1.0,
+    separator_sec: float = 3.0,
     include_audio: bool = True,
 ) -> Tuple[Path, List[VisualBatchSegmentMap]]:
     """Concatena clips quirúrgicos separados por tarjetas `CLIP V1..Vk` ajustando compresión a `max_size_mb`."""

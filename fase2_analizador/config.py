@@ -6,7 +6,16 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+
+DEFAULT_AUDIO_FREE_MODELS: Tuple[str, ...] = ("gemini-3.6-flash", "gemini-3.8-flash")
+DEFAULT_VISUAL_FREE_MODELS: Tuple[str, ...] = (
+    "gemini-4-helium",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+)
 
 
 @dataclass
@@ -15,15 +24,15 @@ class AnalyzerConfig:
     spreadsheet_id: str = ""
     google_backend: str = "auto"
     google_credentials_file: str = ""
-    gemini_model: str = "gemini-4-hydrogen"
+    gemini_model: str = "gemini-4-helium"
     reasoning_effort: str = "high"
     fallback_model: str = ""
-    audio_model: str = ""
-    visual_model: str = ""
-    audio_free_models: List[str] = field(default_factory=list)
-    visual_free_models: List[str] = field(default_factory=list)
+    audio_model: str = "gemini-3.6-flash"
+    visual_model: str = "gemini-4-helium"
+    audio_free_models: List[str] = field(default_factory=lambda: list(DEFAULT_AUDIO_FREE_MODELS))
+    visual_free_models: List[str] = field(default_factory=lambda: list(DEFAULT_VISUAL_FREE_MODELS))
     paid_model: str = "gemini-3.8-flash"
-    force_free_only: bool = False
+    force_free_only: bool = True
     service_tier: str = "standard"
     paid_service_tier: str = "flex"
     allow_standard_fallback: bool = False
@@ -33,20 +42,26 @@ class AnalyzerConfig:
     pipeline_mode: str = "hybrid"
     visual_confirm_mode: str = "video"
     visual_keyframes_count: int = 5
-    visual_batch_size: int = 10
-    visual_batch_separator_sec: float = 1.0
-    visual_batch_max_duration_sec: float = 360.0
+    visual_batch_size: int = 12
+    visual_batch_separator_sec: float = 3.0
+    visual_batch_max_duration_sec: float = 660.0
+    visual_clip_pad_before_sec: float = 12.0
+    visual_clip_pad_after_sec: float = 22.0
+    visual_queue_path: str = "data/cola_carril2.json"
+    require_official_match_for_audio_direct: bool = False
+    silent_motion_detection_enabled: bool = False
+    silent_motion_roi_box: Optional[List[float]] = None
     video_fps: float = 1.0
-    group_hours: float = 2.0
-    max_group_active_min: float = 65.0
+    group_hours: float = 1.5
+    max_group_active_min: float = 95.0
+    files_api_threshold_mb: float = 8.5
     max_inline_clip_mb: float = 9.5
     audio_bitrate_bps: int = 16000
     currency_symbol: str = "S/"
     timezone: str = "America/Lima"
     quota_reset_timezone: str = "America/Los_Angeles"
-    operational_cutoff_time: str = "23:00"
-    sla_deadline: str = "03:45"
-    sla_rescue_start: str = "03:20"
+    daily_flush_time: str = "23:30"
+    inactivity_flush_min: int = 90
     poll_interval_sec: int = 900
     max_wait_before_flush_min: int = 150
     free_min_interval_sec: float = 60.0
@@ -86,17 +101,23 @@ _KEY_MAP = {
     "visualBatchSize": "visual_batch_size",
     "visualBatchSeparatorSec": "visual_batch_separator_sec",
     "visualBatchMaxDurationSec": "visual_batch_max_duration_sec",
+    "visualClipPadBeforeSec": "visual_clip_pad_before_sec",
+    "visualClipPadAfterSec": "visual_clip_pad_after_sec",
+    "visualQueuePath": "visual_queue_path",
+    "requireOfficialMatchForAudioDirect": "require_official_match_for_audio_direct",
+    "silentMotionDetectionEnabled": "silent_motion_detection_enabled",
+    "silentMotionRoiBox": "silent_motion_roi_box",
     "videoFps": "video_fps",
     "groupHours": "group_hours",
     "maxGroupActiveMin": "max_group_active_min",
+    "filesApiThresholdMB": "files_api_threshold_mb",
     "maxInlineClipMB": "max_inline_clip_mb",
     "audioBitrateBps": "audio_bitrate_bps",
     "currencySymbol": "currency_symbol",
     "timezone": "timezone",
     "quotaResetTimezone": "quota_reset_timezone",
-    "operationalCutoffTime": "operational_cutoff_time",
-    "slaDeadline": "sla_deadline",
-    "slaRescueStart": "sla_rescue_start",
+    "dailyFlushTime": "daily_flush_time",
+    "inactivityFlushMin": "inactivity_flush_min",
     "pollIntervalSec": "poll_interval_sec",
     "maxWaitBeforeFlushMin": "max_wait_before_flush_min",
     "freeMinIntervalSec": "free_min_interval_sec",
@@ -108,6 +129,43 @@ _KEY_MAP = {
     "sqliteBridgeEnabled": "sqlite_bridge_enabled",
     "sqliteDbPath": "sqlite_db_path",
 }
+
+
+def resolve_lane_models(cfg: AnalyzerConfig) -> Tuple[str, List[str], str, List[str]]:
+    """Resuelve las dos cadenas de modelos separadas `(audio_primary, audio_chain, visual_primary, visual_chain)`."""
+    audio_chain: List[str] = []
+    for m in (getattr(cfg, "audio_free_models", None) or []):
+        c = str(m or "").strip()
+        if c and c not in audio_chain:
+            audio_chain.append(c)
+    if not audio_chain:
+        audio_chain = list(DEFAULT_AUDIO_FREE_MODELS)
+
+    audio_primary = str(getattr(cfg, "audio_model", "") or "").strip()
+    if audio_primary:
+        if audio_primary in audio_chain:
+            audio_chain.remove(audio_primary)
+        audio_chain.insert(0, audio_primary)
+    else:
+        audio_primary = audio_chain[0]
+
+    visual_chain: List[str] = []
+    for m in (getattr(cfg, "visual_free_models", None) or []):
+        c = str(m or "").strip()
+        if c and c not in visual_chain:
+            visual_chain.append(c)
+    if not visual_chain:
+        visual_chain = list(DEFAULT_VISUAL_FREE_MODELS)
+
+    visual_primary = str(getattr(cfg, "visual_model", "") or "").strip()
+    if visual_primary:
+        if visual_primary in visual_chain:
+            visual_chain.remove(visual_primary)
+        visual_chain.insert(0, visual_primary)
+    else:
+        visual_primary = visual_chain[0]
+
+    return audio_primary, audio_chain, visual_primary, visual_chain
 
 
 def resolve_default_config_path() -> Optional[Path]:
@@ -208,6 +266,34 @@ def load_config(
     if env_sqlite_db:
         cfg.sqlite_db_path = env_sqlite_db
 
+    env_files_thr = os.environ.get("FASE2_FILES_API_THRESHOLD_MB", "").strip()
+    if env_files_thr:
+        cfg.files_api_threshold_mb = float(env_files_thr)
+
+    env_queue = os.environ.get("FASE2_VISUAL_QUEUE_PATH", "").strip()
+    if env_queue:
+        cfg.visual_queue_path = env_queue
+
+    env_req_off = os.environ.get("FASE2_REQUIRE_OFFICIAL_MATCH_FOR_AUDIO_DIRECT", "").strip().lower()
+    if env_req_off in ("1", "true", "yes", "si", "on"):
+        cfg.require_official_match_for_audio_direct = True
+    elif env_req_off in ("0", "false", "no", "off"):
+        cfg.require_official_match_for_audio_direct = False
+
+    env_silent_motion = os.environ.get("FASE2_SILENT_MOTION_DETECTION_ENABLED", "").strip().lower()
+    if env_silent_motion in ("1", "true", "yes", "si", "on"):
+        cfg.silent_motion_detection_enabled = True
+    elif env_silent_motion in ("0", "false", "no", "off"):
+        cfg.silent_motion_detection_enabled = False
+
+    env_flush_time = os.environ.get("FASE2_DAILY_FLUSH_TIME", "").strip()
+    if env_flush_time:
+        cfg.daily_flush_time = env_flush_time
+
+    env_inact_flush = os.environ.get("FASE2_INACTIVITY_FLUSH_MIN", "").strip()
+    if env_inact_flush:
+        cfg.inactivity_flush_min = int(env_inact_flush)
+
     if cli_overrides:
         for attr_name, val in cli_overrides.items():
             if val is not None and hasattr(cfg, attr_name):
@@ -264,19 +350,28 @@ def load_config(
         raise ValueError(f"visual_confirm_mode inválido: {cfg.visual_confirm_mode!r} (usa keyframes|video)")
 
     cfg.visual_keyframes_count = max(1, min(12, int(cfg.visual_keyframes_count)))
-    cfg.visual_batch_size = max(1, min(20, int(cfg.visual_batch_size)))
+    cfg.visual_batch_size = max(1, min(30, int(cfg.visual_batch_size)))
     cfg.visual_batch_separator_sec = max(0.5, min(5.0, float(cfg.visual_batch_separator_sec)))
     cfg.visual_batch_max_duration_sec = max(30.0, float(cfg.visual_batch_max_duration_sec))
+    cfg.visual_clip_pad_before_sec = max(0.0, float(cfg.visual_clip_pad_before_sec))
+    cfg.visual_clip_pad_after_sec = max(0.0, float(cfg.visual_clip_pad_after_sec))
+    cfg.visual_queue_path = str(cfg.visual_queue_path or "data/cola_carril2.json").strip() or "data/cola_carril2.json"
+    cfg.require_official_match_for_audio_direct = bool(cfg.require_official_match_for_audio_direct)
+    cfg.silent_motion_detection_enabled = bool(cfg.silent_motion_detection_enabled)
+    if isinstance(cfg.silent_motion_roi_box, list) and len(cfg.silent_motion_roi_box) == 4:
+        cfg.silent_motion_roi_box = [float(x) for x in cfg.silent_motion_roi_box]
+    else:
+        cfg.silent_motion_roi_box = None
     cfg.video_fps = max(0.25, min(5.0, float(cfg.video_fps)))
     cfg.group_hours = max(0.25, float(cfg.group_hours))
     cfg.max_group_active_min = max(1.0, float(cfg.max_group_active_min))
+    cfg.files_api_threshold_mb = max(0.0, float(cfg.files_api_threshold_mb))
     cfg.max_inline_clip_mb = max(1.0, float(cfg.max_inline_clip_mb))
     cfg.audio_bitrate_bps = max(8000, min(128000, int(cfg.audio_bitrate_bps)))
     cfg.min_video_duration_min = float(cfg.min_video_duration_min)
     cfg.quota_reset_timezone = str(cfg.quota_reset_timezone or "America/Los_Angeles").strip()
-    cfg.operational_cutoff_time = str(cfg.operational_cutoff_time or "23:00").strip()
-    cfg.sla_deadline = str(cfg.sla_deadline or "03:45").strip()
-    cfg.sla_rescue_start = str(cfg.sla_rescue_start or "03:20").strip()
+    cfg.daily_flush_time = str(cfg.daily_flush_time or "").strip()
+    cfg.inactivity_flush_min = max(0, int(cfg.inactivity_flush_min))
     cfg.poll_interval_sec = max(30, int(cfg.poll_interval_sec))
     cfg.max_wait_before_flush_min = max(1, int(cfg.max_wait_before_flush_min))
     cfg.free_min_interval_sec = max(0.0, float(cfg.free_min_interval_sec))

@@ -5,9 +5,22 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 import math
+from pathlib import Path
 import re
+import sqlite3
 import unicodedata
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+
+STEP1_AUDIO_DIRECT_BOOLEANS: Tuple[str, ...] = (
+    "producto_claro",
+    "presentacion_clara",
+    "cantidad_clara",
+    "items_separados_claro",
+    "monto_claro",
+    "medio_pago_claro",
+    "venta_concluida",
+)
 
 
 RESPONSE_SCHEMA: Dict[str, Any] = {
@@ -178,8 +191,8 @@ AUDIO_STEP1_RESPONSE_SCHEMA: Dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "segmento_id": {"type": "string"},
-                    "segundo_en_audio": {"type": "integer"},
-                    "segundo_fin_audio": {"type": "integer"},
+                    "segundo_inicio_completo": {"type": "integer"},
+                    "segundo_fin_completo": {"type": "integer"},
                     "tipo_movimiento": {
                         "type": "string",
                         "enum": ["VENTA", "INGRESO_MERCADERIA", "EGRESO_CAJA", "REVISAR"],
@@ -197,14 +210,20 @@ AUDIO_STEP1_RESPONSE_SCHEMA: Dict[str, Any] = {
                         "type": "string",
                         "enum": ["ALTA", "MEDIA", "BAJA"],
                     },
-                    "necesita_verificacion_visual": {"type": "boolean"},
+                    "producto_claro": {"type": "boolean"},
+                    "presentacion_clara": {"type": "boolean"},
+                    "cantidad_clara": {"type": "boolean"},
+                    "items_separados_claro": {"type": "boolean"},
+                    "monto_claro": {"type": "boolean"},
+                    "medio_pago_claro": {"type": "boolean"},
+                    "venta_concluida": {"type": "boolean"},
                     "motivo_verificacion": {"type": "string"},
                     "notas": {"type": "string"},
                 },
                 "required": [
                     "segmento_id",
-                    "segundo_en_audio",
-                    "segundo_fin_audio",
+                    "segundo_inicio_completo",
+                    "segundo_fin_completo",
                     "tipo_movimiento",
                     "producto",
                     "categoria",
@@ -213,7 +232,13 @@ AUDIO_STEP1_RESPONSE_SCHEMA: Dict[str, Any] = {
                     "monto_detectado",
                     "metodo_pago",
                     "confianza",
-                    "necesita_verificacion_visual",
+                    "producto_claro",
+                    "presentacion_clara",
+                    "cantidad_clara",
+                    "items_separados_claro",
+                    "monto_claro",
+                    "medio_pago_claro",
+                    "venta_concluida",
                     "motivo_verificacion",
                     "notas",
                 ],
@@ -224,6 +249,174 @@ AUDIO_STEP1_RESPONSE_SCHEMA: Dict[str, Any] = {
     "required": ["eventos"],
     "additionalProperties": False,
 }
+
+
+def build_visual_batch_response_schema(clip_ids: Sequence[str]) -> Dict[str, Any]:
+    """Clona `VISUAL_BATCH_RESPONSE_SCHEMA` fijando `enum` obligatorio sobre `clip_id`."""
+    import copy
+
+    schema = copy.deepcopy(VISUAL_BATCH_RESPONSE_SCHEMA)
+    clean_ids = [str(cid).strip() for cid in clip_ids if str(cid).strip()]
+    if clean_ids:
+        schema["properties"]["eventos"]["items"]["properties"]["clip_id"] = {
+            "type": "string",
+            "enum": clean_ids,
+        }
+    return schema
+
+
+def load_official_product_keys(
+    catalog_items: Sequence[Dict[str, Any]],
+    sqlite_db_path: Optional[str] = None,
+) -> Set[str]:
+    """Obtiene el conjunto normalizado de nombres y alias `OFICIAL` desde catálogo y SQLite (si existe)."""
+    official_keys: Set[str] = set()
+    for item in catalog_items or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("estado", "")).strip().upper() != "OFICIAL":
+            continue
+        nk = normalize_product_key(str(item.get("nombre_estandar", "")))
+        if nk:
+            official_keys.add(nk)
+        raw_alias = item.get("alias") or item.get("aliases")
+        if isinstance(raw_alias, str) and raw_alias.strip():
+            for part in raw_alias.split(","):
+                ak = normalize_product_key(part)
+                if ak:
+                    official_keys.add(ak)
+        elif isinstance(raw_alias, (list, tuple, set)):
+            for part in raw_alias:
+                ak = normalize_product_key(str(part))
+                if ak:
+                    official_keys.add(ak)
+
+    db_raw = str(sqlite_db_path or "").strip()
+    if db_raw and Path(db_raw).is_file():
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{Path(db_raw).resolve()}?mode=ro", uri=True)
+            for row in conn.execute("SELECT nombre_key FROM productos WHERE estado = 'OFICIAL';").fetchall():
+                if row and str(row[0] or "").strip():
+                    official_keys.add(str(row[0]).strip())
+            for row in conn.execute(
+                """
+                SELECT a.alias_key
+                FROM alias_productos a
+                JOIN productos p ON p.id_producto = a.id_producto
+                WHERE p.estado = 'OFICIAL';
+                """
+            ).fetchall():
+                if row and str(row[0] or "").strip():
+                    official_keys.add(str(row[0]).strip())
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    return official_keys
+
+
+def evaluate_step1_audio_direct(
+    ev: Dict[str, Any],
+    *,
+    require_official_match: bool = False,
+    official_keys: Optional[Set[str]] = None,
+) -> Tuple[bool, List[str]]:
+    """Validación determinista en Python de las 7 condiciones + reglas contables para `[AUDIO_DIRECTO]`."""
+    reasons: List[str] = []
+    if not isinstance(ev, dict):
+        return False, ["evento_invalido"]
+
+    tipo = str(ev.get("tipo_movimiento", "")).strip().upper()
+    if tipo != "VENTA":
+        reasons.append(f"tipo_no_venta:{tipo or 'VACIO'}")
+
+    for field_name in STEP1_AUDIO_DIRECT_BOOLEANS:
+        val = ev.get(field_name)
+        if not (isinstance(val, bool) and val is True):
+            reasons.append(f"condicion_falsa:{field_name}")
+
+    monto = _parse_canonical_float(ev.get("monto_detectado"))
+    if monto is None or monto <= 0.0:
+        reasons.append("monto_invalido")
+
+    cantidad = _parse_canonical_float(ev.get("cantidad"))
+    if cantidad is None or cantidad <= 0.0:
+        reasons.append("cantidad_invalida")
+
+    metodo = str(ev.get("metodo_pago", "")).strip().upper()
+    if metodo not in {"EFECTIVO", "DIGITAL"}:
+        reasons.append(f"metodo_pago_no_claro:{metodo or 'VACIO'}")
+
+    confianza = str(ev.get("confianza", "")).strip().upper()
+    if confianza != "ALTA":
+        reasons.append(f"confianza_no_alta:{confianza or 'VACIA'}")
+
+    prod_key = normalize_product_key(str(ev.get("producto", "")))
+    if not prod_key:
+        reasons.append("producto_vacio")
+    elif require_official_match:
+        allowed = official_keys or set()
+        if prod_key not in allowed:
+            reasons.append("producto_no_oficial")
+
+    return (len(reasons) == 0), reasons
+
+
+def validate_visual_batch_event(
+    ev: Dict[str, Any],
+    batch_segments: Sequence[Any],
+) -> Tuple[bool, Optional[Any], float, float, str]:
+    """Valida `clip_id` exacto y que ningún timestamp supere la duración real de ese clip."""
+    if not isinstance(ev, dict):
+        return False, None, 0.0, 0.0, "evento_invalido"
+    raw_cid = str(ev.get("clip_id", "") or "").strip().upper()
+    if raw_cid.startswith("CLIP "):
+        raw_cid = raw_cid[5:].strip()
+    if not raw_cid:
+        return False, None, 0.0, 0.0, "clip_id_faltante"
+
+    matched_seg = None
+    for seg in batch_segments:
+        if str(getattr(seg, "clip_id", "") or "").strip().upper() == raw_cid:
+            matched_seg = seg
+            break
+    if matched_seg is None:
+        return False, None, 0.0, 0.0, f"clip_id_desconocido:{raw_cid}"
+
+    raw_orig_start = getattr(matched_seg, "orig_start_sec", None)
+    raw_orig_end = getattr(matched_seg, "orig_end_sec", None)
+    orig_start_val = 0.0 if raw_orig_start is None else float(raw_orig_start)
+    orig_end_val = 0.0 if raw_orig_end is None else float(raw_orig_end)
+    real_dur = max(0.0, orig_end_val - orig_start_val)
+    seg_ini = _parse_canonical_float(ev.get("segundo_en_clip"))
+    seg_fin = _parse_canonical_float(ev.get("segundo_fin_clip"))
+    if seg_ini is None:
+        return False, None, 0.0, 0.0, "segundo_en_clip_invalido"
+    if seg_fin is None:
+        seg_fin = seg_ini
+
+    if seg_ini < 0.0 or seg_fin < 0.0:
+        return False, None, 0.0, 0.0, "timestamp_negativo"
+    if seg_ini > real_dur or seg_fin > real_dur:
+        return (
+            False,
+            None,
+            0.0,
+            0.0,
+            f"timestamp_supera_duracion_clip:{max(seg_ini, seg_fin):.1f}>{real_dur:.1f}",
+        )
+
+    raw_real_start = getattr(matched_seg, "real_orig_start_sec", None)
+    anchor_start = orig_start_val if raw_real_start is None else float(raw_real_start)
+    orig_s = round(anchor_start + seg_ini, 2)
+    orig_e = round(anchor_start + max(seg_ini, seg_fin), 2)
+    return True, matched_seg, orig_s, orig_e, "OK"
 
 
 def normalize_product_key(name: str) -> str:
@@ -371,22 +564,26 @@ def build_audio_group_user_prompt(
         )
     segments_table = "\n".join(table_lines)
 
-    return f"""PASO 1 (SOLO AUDIO AGRUPADO):
+    return f"""PASO 1 (SOLO AUDIO AGRUPADO — FILTRO ESTRICTO DE 7 CONDICIONES):
 Estás escuchando un audio MP3 continuo de {int(round(total_audio_sec))} segundos que reúne el audio íntegro de los bloques de video ordenados cronológicamente (con ~1s de silencio entre archivos).
 
 MAPA EXACTO DE SEGMENTOS:
 {segments_table}
 
 INSTRUCCIONES ESPECÍFICAS DEL PASO 1:
-1. Para cada evento detectado indica `segmento_id` (ej. `"S1"`) y los segundos exactos dentro de ESTE audio (`segundo_en_audio`, `segundo_fin_audio`).
-2. Escucha precios, kilos/unidades, vuelto ("toma", "tu vuelto", "son 7 soles") y pagos digitales ("Yape", "a qué número", confirmación de QR).
-3. Marca `necesita_verificacion_visual: true` (y explica brevemente en `motivo_verificacion`) SIEMPRE QUE ocurra cualquiera de estas situaciones:
-   - El producto no se nombra claramente (ej. "dame este", "¿cuánto pesa?", solo se oye bolsa/balanza).
-   - No se escucha con certeza el monto final cobrado (`monto_detectado: null`).
-   - No se distingue por voz si pagó en `EFECTIVO` o `DIGITAL` (`metodo_pago: "NO_VISIBLE"`).
-   - Hay duda razonable de si fue una venta real en mostrador o una charla informal / llamada telefónica.
-4. Si por voz TODO queda claro con certeza alta (`producto`, `monto_detectado` y `metodo_pago` distinto de `NO_VISIBLE` confirmados), marca `necesita_verificacion_visual: false` para registro directo sin video.
-5. No inventes marcas ni montos que no se escuchen en el audio."""
+1. Para cada evento o pista de mostrador indica `segmento_id` (ej. `"S1"`) y el rango COMPLETO de la atención dentro de ESTE audio en `segundo_inicio_completo` y `segundo_fin_completo`.
+2. Evalúa con rigor los 7 booleanos obligatorios de cada venta:
+   - `producto_claro`: true SOLO si se escuchó literalmente el producto exacto (no "dame este", "uno de esos", ni solo ruido de bolsa).
+   - `presentacion_clara`: true SOLO si se escuchó literalmente el tamaño, peso, sabor o envase (`ml`, `L`, `g`, `kg`, lata/botella/sobre/etc.) cuando el producto tiene variantes. **REGLA EXPLÍCITA:** si no se escuchó literalmente tamaño/envase/sabor de un producto con variantes, marca `presentacion_clara: false`.
+   - `cantidad_clara`: true SOLO si la cantidad exacta está explícita y sin ambigüedad (`cantidad > 0`).
+   - `items_separados_claro`: true SOLO si no hay mezcla de varios ítems ni monto total agrupado dudoso.
+   - `monto_claro`: true SOLO si se escuchó el monto final exacto cobrado (`monto_detectado > 0`).
+   - `medio_pago_claro`: true SOLO si se confirmó por voz `EFECTIVO` o `DIGITAL` (si es `NO_VISIBLE`, debe ser `false`).
+   - `venta_concluida`: true SOLO si la entrega y el cobro concluyeron sin duda.
+3. **VENTAS SILENCIOSAS (PISTAS NO VERBALES DE MOSTRADOR):**
+   Si escuchas actividad de mostrador sin diálogo claro (bolsa, balanza, monedas/cajón de caja, pitido QR/Yape, botellas sobre mostrador o actividad sostenida), **emite igualmente el candidato** con `segundo_inicio_completo`..`segundo_fin_completo`, `venta_concluida: false` y `motivo_verificacion` describiendo la pista, para que Carril 2 lo verifique en video.
+4. Para `INGRESO_MERCADERIA`, `EGRESO_CAJA` y `REVISAR`, explica en `motivo_verificacion` lo escuchado (Python siempre los enviará a Carril 2).
+5. No inventes marcas, presentaciones ni montos que no se escuchen en el audio."""
 
 
 def build_visual_confirm_user_prompt(
@@ -452,17 +649,32 @@ def build_visual_batch_user_prompt(
 ) -> str:
     """Prompt dinámico de Paso 2 para analizar un lote visual con separadores `CLIP V1..Vk`."""
     clip_blocks: List[str] = []
-    for seg in batch_segments:
+    for idx, seg in enumerate(batch_segments):
+        raw_ini = getattr(seg, "real_orig_start_sec", None)
+        anchor_ini = float(seg.orig_start_sec if raw_ini is None else raw_ini)
+        raw_fin = getattr(seg, "real_orig_end_sec", None)
+        anchor_fin = float(seg.orig_end_sec if raw_fin is None else raw_fin)
         base_sec = parse_hms_seconds(seg.hora_inicio_bloque) or 0
-        real_ini = format_hms(base_sec + int(round(seg.orig_start_sec)))
-        real_fin = format_hms(base_sec + int(round(seg.orig_end_sec)))
+        real_ini = format_hms(base_sec + int(round(anchor_ini)))
+        real_fin = format_hms(base_sec + int(round(anchor_fin)))
         b1 = int(round(seg.batch_start_sec))
         b2 = int(round(seg.batch_end_sec))
         m1, s1 = divmod(b1, 60)
         m2, s2 = divmod(b2, 60)
+        dur_max_int = max(0, int(math.floor(max(0.0, anchor_fin - anchor_ini))))
 
         hyp = getattr(seg, "audio_hypothesis", None)
-        if isinstance(hyp, dict):
+        if isinstance(hyp, list) and hyp:
+            parts_h = []
+            for h_item in hyp:
+                if isinstance(h_item, dict):
+                    parts_h.append(
+                        f"{h_item.get('tipo_movimiento')} {h_item.get('producto')} "
+                        f"monto={h_item.get('monto_detectado')} pago={h_item.get('metodo_pago')} "
+                        f"motivo={h_item.get('motivo_verificacion') or 'Verificar'}"
+                    )
+            hyp_desc = "  Hipótesis Paso 1 (audio): " + " ; ".join(parts_h)
+        elif isinstance(hyp, dict):
             hyp_desc = (
                 f"  Hipótesis Paso 1 (audio): producto={hyp.get('producto')} | "
                 f"tipo={hyp.get('tipo_movimiento')} | monto={hyp.get('monto_detectado')} | "
@@ -475,25 +687,33 @@ def build_visual_batch_user_prompt(
                 "  Sin hipótesis previa de audio: verifica si hubo transacción real; si no hubo, NO emitas evento para este clip_id."
             )
 
+        sep_note = ""
+        if idx > 0:
+            prev_cid = batch_segments[idx - 1].clip_id
+            sep_note = f" | precedido por tarjeta: CLIP {seg.clip_id} | VENTANA NUEVA | NO UNIR CON {prev_cid}"
+
         clip_blocks.append(
             f"- CLIP {seg.clip_id} (origen {seg.source_segment_id}) | "
             f"video {m1:02d}:{s1:02d}-{m2:02d}:{s2:02d} ({b1}s..{b2}s) | "
-            f"archivo={seg.archivo} | hora_real {real_ini}-{real_fin}\n{hyp_desc}"
+            f"duracion_maxima=0..{dur_max_int}s | "
+            f"archivo={seg.archivo} | hora_real {real_ini}-{real_fin}{sep_note}\n{hyp_desc}"
         )
 
     clips_table = "\n".join(clip_blocks)
     clip_ids_hint = ", ".join(f'"{seg.clip_id}"' for seg in batch_segments)
 
     return f"""PASO 2 (VERIFICACIÓN VISUAL POR LOTES — {len(batch_segments)} ESCENAS INDEPENDIENTES):
-Estás viendo un video MP4 de {int(round(total_video_sec))} segundos que agrupa {len(batch_segments)} recortes quirúrgicos independientes, cada uno precedido por una pantalla oscura con el título `CLIP V1`, `CLIP V2`, etc.
+Estás viendo un video MP4 de {int(round(total_video_sec))} segundos que agrupa {len(batch_segments)} recortes quirúrgicos independientes.
+- Todos los fotogramas de cada escena llevan el sello fijo `[V1]`, `[V2]`, ... en la **esquina superior derecha**.
+- Entre escenas distintas hay una tarjeta silenciosa de 2.5–3.0 s: `CLIP V2 | VENTANA NUEVA | NO UNIR CON V1`.
 
 MAPA EXACTO DE CLIPS EN ESTE VIDEO:
 {clips_table}
 
 INSTRUCCIONES ESTRICTAS DEL LOTE VISUAL:
 1. Cada `CLIP V1..Vk` es una escena independiente. NUNCA mezcles productos, precios ni métodos de pago de un clip con los de otro clip.
-2. En cada evento devuelto indica el `clip_id` exacto ({clip_ids_hint}) según la tarjeta separadora previa a esa escena.
-3. Indica `segundo_en_clip` y `segundo_fin_clip` en segundos dentro de ESTE video combinado (dentro del rango `Xs..Ys` indicado para ese clip).
+2. En cada evento devuelto indica el `clip_id` exacto ({clip_ids_hint}) según el sello `[Vk]` de la esquina superior derecha.
+3. Indica `segundo_en_clip` y `segundo_fin_clip` como segundos **relativos dentro de ESE `CLIP Vk` (`0` hasta su `duracion_maxima`)**. Nunca superes la duración real del clip.
 4. Transcribe `hora_reloj_camara` (`HH:MM:SS`) tal como aparece en la esquina superior izquierda en el instante de la entrega o cobro (o `""` si está ilegible).
 5. Conserva el monto o detalle escuchado con claridad en la hipótesis del Paso 1 salvo contradicción visual evidente; si confirmas que en un clip NO hubo transacción real, NO emitas evento para ese `clip_id`.
 6. Observa balanza, bolsas, botellas, pantalla de celular (Yape/Plin) o billetes/monedas y devuelve únicamente JSON válido con `"eventos"`."""

@@ -599,44 +599,45 @@ class TestMotionRoiAndGrouping(unittest.TestCase):
         self.assertEqual(len(coalesced), 3)
         self.assertEqual([c[0].segment_id for c in coalesced], ["S1", "S1", "S6"])
 
-    def test_compute_surgical_clip_bounds_adds_20s_tail(self) -> None:
+    def test_compute_surgical_clip_bounds_adds_configurable_margins(self) -> None:
         seg = AudioSegmentMap("S1", 1, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 10.0, 120.0)
-        # (a) Candidato normal: [46, 86] (+20s extra al final respecto a +16s/+6s)
+        # (a) Candidato normal con márgenes por defecto (12s antes, 22s después)
         s_a, e_a = compute_surgical_clip_bounds(seg, 50.0, 55.0, video_duration_sec=1800.0)
-        self.assertEqual((s_a, e_a), (46.0, 86.0))
+        self.assertEqual((s_a, e_a), (38.0, 77.0))
 
-        # (b) Evento al borde final de `seg`: extiende hasta +20s sin superar duración del video
+        # (b) Evento al borde final de `seg`: acotado a seg.orig_end_sec y duración del video
         seg_edge = AudioSegmentMap("S2", 2, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 10.0, 90.0)
         s_b, e_b = compute_surgical_clip_bounds(seg_edge, 80.0, 85.0, video_duration_sec=1800.0)
-        self.assertEqual((s_b, e_b), (76.0, 110.0))
-        _, e_b_cap = compute_surgical_clip_bounds(seg_edge, 80.0, 85.0, video_duration_sec=98.0)
-        self.assertEqual(e_b_cap, 98.0)
+        self.assertEqual((s_b, e_b), (68.0, 90.0))
 
-        # (c) Tope máximo de clip quirúrgico: 55.0 s
-        seg_long = AudioSegmentMap("S3", 3, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 0.0, 150.0)
-        s_c, e_c = compute_surgical_clip_bounds(seg_long, 20.0, 90.0, video_duration_sec=1800.0)
-        self.assertEqual((s_c, e_c), (16.0, 71.0))
+        # (c) Tope máximo de clip quirúrgico: 90.0 s por defecto
+        seg_long = AudioSegmentMap("S3", 3, "b.mp4", "2026-12-15", "08:30:01", Path("/tmp/b.mp4"), 0.0, 200.0)
+        s_c, e_c = compute_surgical_clip_bounds(seg_long, 20.0, 150.0, video_duration_sec=1800.0)
+        self.assertEqual((s_c, e_c), (8.0, 98.0))
 
 
     def test_audio_first_defaults_and_dynamic_visual_partition(self) -> None:
         cfg = AnalyzerConfig()
         self.assertEqual(cfg.audio_bitrate_bps, 16000)
-        self.assertAlmostEqual(cfg.max_group_active_min, 65.0)
-        self.assertEqual(cfg.visual_batch_size, 10)
-        self.assertAlmostEqual(cfg.visual_batch_max_duration_sec, 360.0)
+        self.assertAlmostEqual(cfg.group_hours, 1.5)
+        self.assertAlmostEqual(cfg.max_group_active_min, 95.0)
+        self.assertEqual(cfg.visual_batch_size, 12)
+        self.assertAlmostEqual(cfg.visual_batch_max_duration_sec, 660.0)
+        self.assertAlmostEqual(cfg.visual_batch_separator_sec, 3.0)
+        self.assertAlmostEqual(cfg.files_api_threshold_mb, 8.5)
 
-        # 8 clips de 40s (320s <= 360s y 8 <= 10) deben caber en 1 solo lote
+        # 12 clips de 50s (600s <= 660s y 12 <= 12) caben en 1 solo lote
         seg = AudioSegmentMap("S1", 1, "c.mp4", "2026-12-19", "09:00:00", Path("/tmp/c.mp4"), 0.0, 1800.0)
-        targets_8 = [(seg, float(i * 60), float(i * 60 + 40), {"producto": f"P{i}"}) for i in range(8)]
-        batches_8 = partition_visual_targets(targets_8, max_batch_size=10, max_batch_duration_sec=360.0)
-        self.assertEqual(len(batches_8), 1)
-        self.assertEqual(len(batches_8[0]), 8)
+        targets_12 = [(seg, float(i * 60), float(i * 60 + 50), {"producto": f"P{i}"}) for i in range(12)]
+        batches_12 = partition_visual_targets(targets_12, max_batch_size=12, max_batch_duration_sec=660.0)
+        self.assertEqual(len(batches_12), 1)
+        self.assertEqual(len(batches_12[0]), 12)
 
-        # 10 clips de 45s (450s > 360s) deben dividirse por tope de duración
-        targets_10 = [(seg, float(i * 60), float(i * 60 + 45), {"producto": f"P{i}"}) for i in range(10)]
-        batches_10 = partition_visual_targets(targets_10, max_batch_size=10, max_batch_duration_sec=360.0)
-        self.assertEqual(len(batches_10), 2)
-        self.assertEqual([len(b) for b in batches_10], [8, 2])
+        # 12 clips de 70s (840s > 660s) deben dividirse por tope de duración
+        targets_long = [(seg, float(i * 80), float(i * 80 + 70), {"producto": f"P{i}"}) for i in range(12)]
+        batches_long = partition_visual_targets(targets_long, max_batch_size=12, max_batch_duration_sec=660.0)
+        self.assertEqual(len(batches_long), 2)
+        self.assertEqual([len(b) for b in batches_long], [9, 3])
 
     def test_partition_visual_targets_balanced_and_duration_cap(self) -> None:
         def make_target(idx: int, dur_sec: float = 40.0):
@@ -711,9 +712,10 @@ class TestMotionRoiAndGrouping(unittest.TestCase):
         prompt = build_visual_batch_user_prompt(segs, 82.0)
         self.assertIn("CLIP V1", prompt)
         self.assertIn("CLIP V2", prompt)
+        self.assertIn("NO UNIR CON V1", prompt)
         self.assertIn("Hipótesis Paso 1", prompt)
         self.assertIn("Sin hipótesis previa de audio", prompt)
-        self.assertIn("42s..82s", prompt)
+        self.assertIn("duracion_maxima=0..40s", prompt)
 
         required_fields = VISUAL_BATCH_RESPONSE_SCHEMA["properties"]["eventos"]["items"]["required"]
         self.assertIn("clip_id", required_fields)
@@ -796,14 +798,14 @@ class TestMotionRoiAndGrouping(unittest.TestCase):
                 max_size_mb=9.5,
                 target_width=640,
                 target_fps=1.0,
-                separator_sec=1.0,
+                separator_sec=3.0,
                 include_audio=True,
             )
             self.assertTrue(out_batch.is_file())
             self.assertLess(out_batch.stat().st_size, 9.5 * 1024 * 1024)
-            self.assertGreaterEqual(mapped[0].batch_start_sec, 1.0)
+            self.assertGreaterEqual(mapped[0].batch_start_sec, 0.0)
             self.assertGreater(mapped[0].batch_end_sec, mapped[0].batch_start_sec)
-            self.assertGreaterEqual(mapped[1].batch_start_sec, mapped[0].batch_end_sec + 1.0)
+            self.assertGreaterEqual(mapped[1].batch_start_sec, mapped[0].batch_end_sec + 3.0)
             self.assertGreater(mapped[1].batch_end_sec, mapped[1].batch_start_sec)
             self.assertEqual(inspect_audio(out_batch).status, "OK")
             with av.open(str(out_batch)) as container:
