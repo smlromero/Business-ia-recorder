@@ -389,11 +389,11 @@ def validate_visual_batch_event(
     if matched_seg is None:
         return False, None, 0.0, 0.0, f"clip_id_desconocido:{raw_cid}"
 
-    real_dur = max(
-        0.0,
-        float(getattr(matched_seg, "orig_end_sec", 0.0))
-        - float(getattr(matched_seg, "orig_start_sec", 0.0)),
-    )
+    raw_orig_start = getattr(matched_seg, "orig_start_sec", None)
+    raw_orig_end = getattr(matched_seg, "orig_end_sec", None)
+    orig_start_val = 0.0 if raw_orig_start is None else float(raw_orig_start)
+    orig_end_val = 0.0 if raw_orig_end is None else float(raw_orig_end)
+    real_dur = max(0.0, orig_end_val - orig_start_val)
     seg_ini = _parse_canonical_float(ev.get("segundo_en_clip"))
     seg_fin = _parse_canonical_float(ev.get("segundo_fin_clip"))
     if seg_ini is None:
@@ -412,9 +412,8 @@ def validate_visual_batch_event(
             f"timestamp_supera_duracion_clip:{max(seg_ini, seg_fin):.1f}>{real_dur:.1f}",
         )
 
-    anchor_start = float(
-        getattr(matched_seg, "real_orig_start_sec", getattr(matched_seg, "orig_start_sec", 0.0))
-    )
+    raw_real_start = getattr(matched_seg, "real_orig_start_sec", None)
+    anchor_start = orig_start_val if raw_real_start is None else float(raw_real_start)
     orig_s = round(anchor_start + seg_ini, 2)
     orig_e = round(anchor_start + max(seg_ini, seg_fin), 2)
     return True, matched_seg, orig_s, orig_e, "OK"
@@ -651,8 +650,10 @@ def build_visual_batch_user_prompt(
     """Prompt dinámico de Paso 2 para analizar un lote visual con separadores `CLIP V1..Vk`."""
     clip_blocks: List[str] = []
     for idx, seg in enumerate(batch_segments):
-        anchor_ini = float(getattr(seg, "real_orig_start_sec", seg.orig_start_sec))
-        anchor_fin = float(getattr(seg, "real_orig_end_sec", seg.orig_end_sec))
+        raw_ini = getattr(seg, "real_orig_start_sec", None)
+        anchor_ini = float(seg.orig_start_sec if raw_ini is None else raw_ini)
+        raw_fin = getattr(seg, "real_orig_end_sec", None)
+        anchor_fin = float(seg.orig_end_sec if raw_fin is None else raw_fin)
         base_sec = parse_hms_seconds(seg.hora_inicio_bloque) or 0
         real_ini = format_hms(base_sec + int(round(anchor_ini)))
         real_fin = format_hms(base_sec + int(round(anchor_fin)))
