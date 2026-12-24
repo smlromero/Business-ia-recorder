@@ -10,6 +10,18 @@ from typing import Any, Dict, List
 
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+VALID_VALUE_INPUT_OPTIONS = ("USER_ENTERED", "RAW")
+
+
+def resolve_value_input_option(raw_option: Any, default: str = "USER_ENTERED") -> str:
+    """Valida y normaliza `valueInputOption` (`USER_ENTERED` o `RAW`)."""
+    candidate = default if raw_option is None or str(raw_option).strip() == "" else raw_option
+    normalized = str(candidate).strip().upper()
+    if normalized not in VALID_VALUE_INPUT_OPTIONS:
+        raise ValueError(
+            f"valueInputOption inválido: {raw_option!r} (usa {'|'.join(VALID_VALUE_INPUT_OPTIONS)})"
+        )
+    return normalized
 
 
 def resolve_credentials_path(credentials_file: str = "") -> str:
@@ -121,7 +133,7 @@ class GoogleDriveApiClient:
 
 
 class GoogleSheetsApiClient:
-    """Cliente de Google Sheets API v4 con evaluación de fórmulas (`USER_ENTERED`)."""
+    """Cliente de Google Sheets API v4 con soporte para `USER_ENTERED` y `RAW` por operación."""
 
     def __init__(self, credentials_file: str = ""):
         self.credentials_file = credentials_file
@@ -142,9 +154,15 @@ class GoogleSheetsApiClient:
         )
         return list(resp.get("values", []))
 
-    def batch_ops(self, spreadsheet_id: str, ops: List[Dict[str, Any]]) -> None:
+    def batch_ops(
+        self,
+        spreadsheet_id: str,
+        ops: List[Dict[str, Any]],
+        value_input_option: str = "USER_ENTERED",
+    ) -> None:
         if not ops:
             return
+        default_opt = resolve_value_input_option(value_input_option)
         service = self._get_service()
         values_api = service.spreadsheets().values()
         for op in ops:
@@ -153,18 +171,22 @@ class GoogleSheetsApiClient:
             data = op.get("data", [])
             if not range_a1:
                 continue
+            op_input_opt = resolve_value_input_option(
+                op.get("valueInputOption") or op.get("value_input"),
+                default=default_opt,
+            )
             if kind == "write":
                 values_api.update(
                     spreadsheetId=spreadsheet_id,
                     range=range_a1,
-                    valueInputOption="USER_ENTERED",
+                    valueInputOption=op_input_opt,
                     body={"values": data},
                 ).execute()
             elif kind == "append":
                 values_api.append(
                     spreadsheetId=spreadsheet_id,
                     range=range_a1,
-                    valueInputOption="USER_ENTERED",
+                    valueInputOption=op_input_opt,
                     insertDataOption="INSERT_ROWS",
                     body={"values": data},
                 ).execute()
